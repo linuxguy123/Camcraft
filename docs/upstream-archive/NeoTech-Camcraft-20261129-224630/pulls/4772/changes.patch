@@ -1,0 +1,511 @@
+From 1bdfbc8a1f4f471c8bd69745eca3bdf8ca05abbe Mon Sep 17 00:00:00 2001
+From: mkinney <mike.kinney@gmail.com>
+Date: Sun, 29 Nov 2026 20:21:22 +0100
+Subject: [PATCH] fix(app): 3D Finish keeps its cut to the picked faces
+
+A 3D Finish with a face selection generated on the whole model and
+never read the picks, so the posted path covered the whole part with
+no note. The picks now resolve to the facets of the picked faces
+(operation/finish_picks.rs); their footprint along the tool axis,
+grown by the tool radius, clips the tool-centre path through the
+area controls' own clip (finish_clip::clip_path). A selection that
+cannot limit the path (no face, faces that stand along the tool axis,
+picks on several models) is named in a note.
+
+Pinned by area_open::finish3d_faces.
+
+Fixes #4734
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ crates/app/src/operation/finish_clip.rs      |  16 ++
+ crates/app/src/operation/finish_picks.rs     | 155 ++++++++++++++++++
+ crates/app/src/operation/generate.rs         |   7 +
+ crates/app/src/operation/job.rs              |   3 +
+ crates/app/src/operation/mod.rs              |   1 +
+ crates/app/tests/area_open.rs                |   3 +
+ crates/app/tests/area_open/finish3d_faces.rs | 158 +++++++++++++++++++
+ docs/decisions/4734-finish3d-picked-faces.md |  41 +++++
+ 8 files changed, 384 insertions(+)
+ create mode 100644 crates/app/src/operation/finish_picks.rs
+ create mode 100644 crates/app/tests/area_open/finish3d_faces.rs
+ create mode 100644 docs/decisions/4734-finish3d-picked-faces.md
+
+diff --git a/crates/app/src/operation/finish_clip.rs b/crates/app/src/operation/finish_clip.rs
+index c551d4d7ae..9fda0d1cea 100644
+--- a/crates/app/src/operation/finish_clip.rs
++++ b/crates/app/src/operation/finish_clip.rs
+@@ -42,6 +42,22 @@ pub(super) fn centre_area(area: &Region, forbidden: &[(&'static str, Region)], r
+     Ok(c)
+ }
+ 
++/// #4734: the centre area under picked faces - within a tool radius of
++/// their `footprint`, and inside `clip` (the area controls' centre area)
++/// when one exists. No footprint changes nothing.
++pub(super) fn within_picks(clip: Option<Region>, footprint: Option<&Region>, r: f64) -> Result<Option<Region>, GenError> {
++    let Some(footprint) = footprint else { return Ok(clip) };
++    let reach = footprint.offset(r)?;
++    let Some(clip) = clip else { return Ok(Some(reach)) };
++    let both = clip.intersect(&reach)?;
++    if both.area().abs() < AREA_EPS {
++        return Err(GenError::Empty(
++            "the Boundary settings leave none of the picked faces for the tool to stand over - relax them, or re-pick".into(),
++        ));
++    }
++    Ok(Some(both))
++}
++
+ fn inside(allow: &Region, p: Point3) -> bool {
+     allow.contains(Point2::new(p.x, p.y))
+ }
+diff --git a/crates/app/src/operation/finish_picks.rs b/crates/app/src/operation/finish_picks.rs
+new file mode 100644
+index 0000000000..23b59b0780
+--- /dev/null
++++ b/crates/app/src/operation/finish_picks.rs
+@@ -0,0 +1,155 @@
++//! The 3D Finish's picked faces (#4734), read from the world: a face
++//! selection names the faces the path keeps to - the tool centre stays
++//! within a tool radius of their footprint along the tool axis - and a
++//! pick that cannot limit the path is named in a note, never silently
++//! read as the whole model. The drive mesh, the gouge laws and the
++//! verify still read every facet of the picked model; only the cut is
++//! kept to the picks (`finish_clip::clip_path`).
++//!
++//! Each face resolves to FACET INDICES of its model, the rotary picks'
++//! own device (`rotary_picks`): a one-model selection's material is
++//! that model's facets in order, so the indices name the same facets
++//! in whatever frame the job carries the material into.
++//!
++//! Provenance: our own resolution over the feature layer's face and
++//! patch ids; the footprint is the plain XY projection of a triangle
++//! set, united (computational geometry textbook material). No vendor
++//! material.
++
++use flecs_ecs::prelude::World;
++
++use crate::geo2d::{Loop, Point2, Region};
++use crate::geometry::feature;
++use crate::geometry::Triangle;
++use crate::machining2d::GenError;
++use crate::model;
++use crate::schema::Operation;
++
++use super::types::{FeatureSel, GeoSel, OpParams, SrcRef};
++
++const KIND: &str = "3D Finish";
++/// Below this (mm^2) a projected facet, or the whole footprint, is nothing.
++const AREA_EPS: f64 = 1e-6;
++
++/// What a 3D Finish selection resolved to.
++pub(super) enum Picked {
++    /// The picked faces' facets, as indices into the picked model's
++    /// facet list, and the labels of the picks that are not faces.
++    Faces { facets: Vec<u32>, faces: usize, others: Vec<String> },
++    /// The selection cannot limit the path; the reason, said by name.
++    Unusable(String),
++}
++
++/// The picks of a 3D Finish whose source is a selection; None for every
++/// other kind and source (the whole-model read, untouched).
++pub(super) fn picks_of(world: &World, op: &Operation) -> Option<Result<Picked, GenError>> {
++    let SrcRef::Selection(items) = &op.src else { return None };
++    matches!(op.params, OpParams::Finish3D { .. }).then(|| resolve(world, items))
++}
++
++fn resolve(world: &World, items: &[GeoSel]) -> Result<Picked, GenError> {
++    let Some(first) = items.first() else {
++        return Ok(Picked::Unusable("the selection is empty".into()));
++    };
++    if let Some(other) = items.iter().find(|g| g.entity != first.entity) {
++        return Ok(Picked::Unusable(format!("the picks are on different models ('{}' and '{}')", first.entity, other.entity)));
++    }
++    let gone = |label: &str| GenError::Invalid(format!("{KIND}: {label} is no longer in the model: re-pick it"));
++    let name = first.entity.as_str();
++    let mut facets: Vec<u32> = Vec::new();
++    let mut faces = 0usize;
++    let mut others = Vec::new();
++    let mut features = None;
++    for g in items {
++        let label = crate::pick::geo_label(world, g);
++        let fids = match g.feature {
++            FeatureSel::Face(_) | FeatureSel::Patch(_) => {
++                if features.is_none() {
++                    features = model::find_by_name(world, name).and_then(|e| model::features_of(world, &e));
++                }
++                let fs = features.as_ref().ok_or_else(|| gone(&format!("'{name}'")))?;
++                match g.feature {
++                    FeatureSel::Patch(pid) => feature::patches(fs).into_iter().find(|p| p.id == pid).ok_or_else(|| gone(&label))?.faces,
++                    FeatureSel::Face(fid) => vec![fid],
++                    _ => Vec::new(),
++                }
++            }
++            FeatureSel::Chain(_) | FeatureSel::Vertex(_) | FeatureSel::SketchChain(_) | FeatureSel::SketchLayer(_) => {
++                others.push(label);
++                continue;
++            }
++        };
++        let Some(fs) = features.as_ref() else { continue };
++        for fid in fids {
++            let face = fs.faces.iter().find(|f| f.id == fid).ok_or_else(|| gone(&label))?;
++            facets.extend(face.facets.iter().copied());
++        }
++        faces += 1;
++    }
++    if faces == 0 {
++        return Ok(Picked::Unusable(format!("{} is not a face", list(&others))));
++    }
++    Ok(Picked::Faces { facets, faces, others })
++}
++
++fn list(labels: &[String]) -> String {
++    match labels {
++        [one] => one.clone(),
++        [first, rest @ ..] => format!("{first} and {} more", rest.len()),
++        [] => "the selection".into(),
++    }
++}
++
++/// How the picks limit the path: the footprint the tool centre keeps
++/// near (None is the whole model), and the note that names what the
++/// picks could not do.
++pub(super) struct Limit {
++    pub(super) footprint: Option<Region>,
++    pub(super) note: Option<String>,
++}
++
++fn whole(reason: &str) -> Limit {
++    Limit {
++        footprint: None,
++        note: Some(format!(
++            "{KIND} machines the whole model: {reason}, so the selection cannot limit the path - pick faces the tool sees from above, or set a machining boundary"
++        )),
++    }
++}
++
++/// The picks read against `material` (the picked model's facets, in the
++/// job's own frame, +Z the tool axis). No selection limits nothing and
++/// says nothing.
++pub(super) fn limit(picks: Option<Result<Picked, GenError>>, material: &[Triangle]) -> Result<Limit, GenError> {
++    let Some(picks) = picks else { return Ok(Limit { footprint: None, note: None }) };
++    let (facets, faces, others) = match picks? {
++        Picked::Unusable(reason) => return Ok(whole(&reason)),
++        Picked::Faces { facets, faces, others } => (facets, faces, others),
++    };
++    let mut loops = Vec::with_capacity(facets.len());
++    for i in facets {
++        let Some(t) = material.get(i as usize) else {
++            return Err(GenError::Invalid(format!("{KIND}: a picked face is no longer in the model: re-pick it")));
++        };
++        let (a, b, c) = (Point2::new(t.a.x, t.a.y), Point2::new(t.b.x, t.b.y), Point2::new(t.c.x, t.c.y));
++        let twice = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
++        if !twice.is_finite() || twice.abs() < 2.0 * AREA_EPS {
++            continue; // seen edge-on along the tool axis, or degenerate
++        }
++        // The union wants material counter-clockwise, whichever way the face looks.
++        let pts = if twice > 0.0 { vec![a, b, c] } else { vec![a, c, b] };
++        if let Ok(l) = Loop::new(pts) {
++            loops.push(l);
++        }
++    }
++    if loops.is_empty() {
++        let what = if faces == 1 { "the picked face stands" } else { "the picked faces stand" };
++        return Ok(whole(&format!("{what} along the tool axis and bound no area")));
++    }
++    let footprint = Region::union_all(loops)?;
++    if footprint.area().abs() < AREA_EPS {
++        return Ok(whole("the picked faces bound no area"));
++    }
++    let note = (!others.is_empty()).then(|| format!("{KIND} keeps to the picked faces; {} is not a face and does not limit the path", list(&others)));
++    Ok(Limit { footprint: Some(footprint), note })
++}
+diff --git a/crates/app/src/operation/generate.rs b/crates/app/src/operation/generate.rs
+index 887514c29b..dc450b4af6 100644
+--- a/crates/app/src/operation/generate.rs
++++ b/crates/app/src/operation/generate.rs
+@@ -100,6 +100,7 @@ fn run_job_arms(job: GenJob) -> Result<(Toolpath, Vec<Warning>), GenError> {
+         mut drive_chains,
+         mut slot_bound,
+         mut rotary_picks,
++        mut finish_picks,
+         mut prior,
+         prior_staged: _,
+         verify_prior,
+@@ -1554,6 +1555,11 @@ fn run_job_arms(job: GenJob) -> Result<(Toolpath, Vec<Warning>), GenError> {
+                 Some((forbidden, _)) => Some(super::finish_clip::centre_area(&region, &forbidden, d * 0.5)?),
+                 None => None,
+             };
++            // #4734: picked faces limit the cut - the centre keeps within
++            // a tool radius of their footprint, inside the area controls'
++            // own area; a pick that cannot limit it is named in a note.
++            let picked = super::finish_picks::limit(finish_picks.take(), &m_gen.facets)?;
++            let clip = super::finish_clip::within_picks(clip, picked.footprint.as_ref(), d * 0.5)?;
+             let clip = super::avoid::finish_centre_area(
+                 clip, &region, avoid_spec.as_ref(), &fp, yaw_ctx.as_ref().map(|(yaw, _)| *yaw),
+             )?;
+@@ -1723,6 +1729,7 @@ fn run_job_arms(job: GenJob) -> Result<(Toolpath, Vec<Warning>), GenError> {
+                     spec.names_list()
+                 ));
+             }
++            path.notes.extend(picked.note);
+             if let Some((f, w)) = &land {
+                 path.notes.push(f.note(*w));
+             }
+diff --git a/crates/app/src/operation/job.rs b/crates/app/src/operation/job.rs
+index c550254534..4a09bc69c1 100644
+--- a/crates/app/src/operation/job.rs
++++ b/crates/app/src/operation/job.rs
+@@ -67,6 +67,8 @@ pub struct GenJob {
+     pub(super) slot_bound: Option<Result<crate::machining2d::SlotBound, GenError>>,
+     /// #2848: a rotary op's picked faces, read here; the rotary arms keep to them or refuse by name.
+     pub(super) rotary_picks: Option<Result<super::rotary_picks::Picked, GenError>>,
++    /// #4734: a 3D Finish's picked faces, read here; its arm keeps the cut to them or says why not.
++    pub(super) finish_picks: Option<Result<super::finish_picks::Picked, GenError>>,
+     /// The rest grid, once [`GenJob::settle_prior`] has cut `prior_staged`.
+     pub(super) prior: Option<Result<Arc<crate::rest::PriorState>, GenError>>,
+     /// #3035: the rest grid's world reads, done at collect; its stock
+@@ -525,6 +527,7 @@ pub fn collect_job(world: &World, op: &Operation, op_name: &str) -> Result<GenJo
+         drive_chains,
+         slot_bound,
+         rotary_picks: super::rotary_picks::picks_of(world, op),
++        finish_picks: super::finish_picks::picks_of(world, op),
+         prior: None,
+         prior_staged,
+         verify_prior,
+diff --git a/crates/app/src/operation/mod.rs b/crates/app/src/operation/mod.rs
+index e97a77fd39..2355b028fa 100644
+--- a/crates/app/src/operation/mod.rs
++++ b/crates/app/src/operation/mod.rs
+@@ -215,6 +215,7 @@ pub use sketch_memo::{
+ };
+ mod contour_sketch;
+ mod finish_clip;
++mod finish_picks;
+ mod finish_entry;
+ mod boundary_ctx;
+ mod boundary_picks;
+diff --git a/crates/app/tests/area_open.rs b/crates/app/tests/area_open.rs
+index 1c0a494a7a..3ef29620a0 100644
+--- a/crates/app/tests/area_open.rs
++++ b/crates/app/tests/area_open.rs
+@@ -18,6 +18,9 @@
+ mod area_support;
+ #[path = "area_open/start_point.rs"]
+ mod start_point;
++// #4734: the 3D Finish keeps to its picked faces.
++#[path = "area_open/finish3d_faces.rs"]
++mod finish3d_faces;
+ 
+ use area_support::*;
+ 
+diff --git a/crates/app/tests/area_open/finish3d_faces.rs b/crates/app/tests/area_open/finish3d_faces.rs
+new file mode 100644
+index 0000000000..49de8d7bb7
+--- /dev/null
++++ b/crates/app/tests/area_open/finish3d_faces.rs
+@@ -0,0 +1,158 @@
++//! The 3D Finish and a face selection (#4734): the picked faces limit
++//! where the path cuts - the tool centre keeps within a tool radius of
++//! their footprint - and a pick that cannot limit the path (a wall the
++//! tool axis sees edge-on) is named in a note, never silently read as
++//! the whole model. The fixture is a 40 x 30 x 20 block with a slot
++//! 6 mm wide and 5 mm deep along Y (floor at z 15, x -3..3).
++//! Gate map: covers app::operation (finish_picks, generate: the 3D
++//! Finish arm, finish_clip).
++//! Provenance: this suite's original fixture; the law is the Prime
++//! Directive's "correct, or visibly refused".
++
++use super::*;
++use camcraft_app::geometry::{Mesh, Triangle};
++
++/// The catalog ball, 3 mm across.
++const BALL: &str = "BN-0300";
++const BALL_R: f64 = 1.5;
++/// The slot: x -HALF..HALF, the block's whole length in Y, floor at FLOOR.
++const HALF: f64 = 3.0;
++const FLOOR: f64 = 15.0;
++const TOP: f64 = 20.0;
++const LEN: f64 = 15.0;
++
++/// The slotted block: the XZ profile swept along Y, every wall and cap
++/// split at the profile's own stations so the mesh is one closed solid.
++fn slotted_block() -> Mesh {
++    // The profile, counter-clockwise seen from -Y (x right, z up).
++    let prof: [(f64, f64); 12] = [
++        (-20.0, 0.0), (-HALF, 0.0), (HALF, 0.0), (20.0, 0.0), (20.0, FLOOR), (20.0, TOP),
++        (HALF, TOP), (HALF, FLOOR), (-HALF, FLOOR), (-HALF, TOP), (-20.0, TOP), (-20.0, FLOOR),
++    ];
++    let at = |(x, z): (f64, f64), y: f64| Point3::new(x, y, z);
++    let mut f = Vec::new();
++    let mut quad = |a: Point3, b: Point3, c: Point3, d: Point3| {
++        f.push(Triangle::new(a, b, c));
++        f.push(Triangle::new(a, c, d));
++    };
++    for i in 0..prof.len() {
++        let (p, q) = (prof[i], prof[(i + 1) % prof.len()]);
++        quad(at(p, -LEN), at(p, LEN), at(q, LEN), at(q, -LEN));
++    }
++    let rects = [(-20.0, 0.0, -HALF, FLOOR), (-HALF, 0.0, HALF, FLOOR), (HALF, 0.0, 20.0, FLOOR), (-20.0, FLOOR, -HALF, TOP), (HALF, FLOOR, 20.0, TOP)];
++    for (x0, z0, x1, z1) in rects {
++        quad(at((x0, z0), -LEN), at((x1, z0), -LEN), at((x1, z1), -LEN), at((x0, z1), -LEN));
++        quad(at((x0, z1), LEN), at((x1, z1), LEN), at((x1, z0), LEN), at((x0, z0), LEN));
++    }
++    Mesh::from_facets(f)
++}
++
++fn slot_world() -> World {
++    let world = world_with(Some(ImportModel::from_mesh("part", slotted_block())), 0.0, TOP);
++    let ball = catalog().into_iter().find(|(n, _)| *n == BALL).map(|(_, t)| t).expect("catalog ball");
++    History::default().execute(&world, AddTool::new(&world, BALL, ball).expect("tool"));
++    world
++}
++
++/// The face of the part whose facets all satisfy `on`.
++fn face_where(world: &World, on: impl Fn(&Point3) -> bool) -> GeoSel {
++    let e = model::find_by_name(world, "part").expect("part");
++    let fs = model::features_of(world, &e).expect("features");
++    let tris = model::facets_of(world, &e).expect("facets");
++    let face = fs
++        .faces
++        .iter()
++        .find(|face| {
++            !face.facets.is_empty()
++                && face.facets.iter().all(|&i| {
++                    let t = tris[i as usize];
++                    [t.a, t.b, t.c].iter().all(&on)
++                })
++        })
++        .expect("the face is in the model");
++    GeoSel { entity: "part".into(), feature: FeatureSel::Face(face.id) }
++}
++
++fn floor(world: &World) -> GeoSel {
++    face_where(world, |p| (p.z - FLOOR).abs() < 1e-9)
++}
++
++/// The slot wall at x = `x`.
++fn wall(world: &World, x: f64) -> GeoSel {
++    face_where(world, |p| (p.x - x).abs() < 1e-9 && p.z >= FLOOR - 1e-9)
++}
++
++/// A Parallel 3D Finish along Y over `src`, down to the slot's floor.
++fn finish(src: SrcRef) -> Operation {
++    let params = OpParams::Finish3D {
++        pattern: camcraft_app::finishing3d::FinishPattern::Parallel,
++        direction_angle: 90.0,
++        stepover: Some(0.5),
++        tolerance: 0.05,
++        clearance_z: Height::fixed(40.0),
++        retract_z: None,
++        top_z: Height::fixed(TOP + 1.0),
++        bottom_z: Height::fixed(FLOOR),
++        feed: 500.0,
++        plunge_feed: 100.0,
++        climb: true,
++        ramp: false,
++        min_step: None,
++        ramp_angle: 45.0,
++        entry_ramp: false,
++        steep_stepover: None,
++        pencil_reference: None,
++        fill_openings: None,
++        gap_link: camcraft_app::finishing3d::GapLink::Jump,
++        waterlines: true,
++        pass_start: Default::default(),
++        picks: Default::default(),
++    };
++    let mut o = op(src, params, AreaControls::default());
++    o.tool = BALL.into();
++    o
++}
++
++/// How far `p` stands outside the slot's footprint, in XY.
++fn off_slot(p: &Point3) -> f64 {
++    (p.x.abs() - HALF).max(p.y.abs() - LEN).max(0.0)
++}
++
++#[test]
++fn finish3d_keeps_its_cut_within_a_tool_radius_of_the_picked_faces() {
++    let world = slot_world();
++    // The whole model: the path covers the block from side to side.
++    let (whole, _) = run(&world, &finish(SrcRef::Entity("part".into()))).expect("the whole block");
++    assert!(feeds(&whole).iter().any(|p| p.x.abs() > 15.0), "the whole model is cut out to its sides");
++
++    // The slot's three faces picked: every feed point keeps to them.
++    let picks = vec![floor(&world), wall(&world, -HALF), wall(&world, HALF)];
++    let (path, _) = run(&world, &finish(SrcRef::Selection(picks))).expect("the picked slot generates");
++    let pts = feeds(&path);
++    assert!(!pts.is_empty(), "the slot is cut");
++    let worst = pts.iter().map(off_slot).fold(0.0, f64::max);
++    assert!(worst <= BALL_R + EPS, "a feed point stands {worst:.3} mm off the picked faces, past the tool radius {BALL_R}");
++    assert!(pts.iter().any(|p| (p.z - FLOOR).abs() < 0.05 && p.x.abs() < 1.0), "the ball reaches the picked floor");
++    assert!(pts.iter().any(|p| p.y < -LEN + 1.0) && pts.iter().any(|p| p.y > LEN - 1.0), "the slot is cut from end to end");
++    // Every plunge lands over the picks too: nothing re-enters off them.
++    for m in path.moves.iter().filter(|m| m.kind == MoveKind::Plunge) {
++        assert!(off_slot(&m.to) <= BALL_R + EPS, "a plunge at ({:.3}, {:.3}) is off the picked faces", m.to.x, m.to.y);
++    }
++    assert!(!path.notes.iter().any(|n| n.contains("cannot limit")), "a usable pick leaves no note: {:?}", path.notes);
++}
++
++#[test]
++fn finish3d_names_a_pick_that_cannot_limit_the_path() {
++    let world = slot_world();
++    // One wall alone: the tool axis sees it edge-on, so it bounds no area.
++    let (path, _) = run(&world, &finish(SrcRef::Selection(vec![wall(&world, HALF)]))).expect("the wall pick generates");
++    let note = path.notes.iter().find(|n| n.contains("cannot limit the path")).unwrap_or_else(|| panic!("the pick is named: {:?}", path.notes));
++    assert!(note.starts_with("3D Finish machines the whole model"), "{note}");
++    assert!(feeds(&path).iter().any(|p| p.x.abs() > 15.0), "the note tells the truth: the whole model is cut");
++
++    // The floor with that wall: the floor limits the path, and no note lies.
++    let (path, _) = run(&world, &finish(SrcRef::Selection(vec![floor(&world), wall(&world, HALF)]))).expect("floor and wall");
++    assert!(!path.notes.iter().any(|n| n.contains("cannot limit")), "{:?}", path.notes);
++    let worst = feeds(&path).iter().map(off_slot).fold(0.0, f64::max);
++    assert!(worst <= BALL_R + EPS, "a feed point stands {worst:.3} mm off the picked floor");
++}
+diff --git a/docs/decisions/4734-finish3d-picked-faces.md b/docs/decisions/4734-finish3d-picked-faces.md
+new file mode 100644
+index 0000000000..79037e6452
+--- /dev/null
++++ b/docs/decisions/4734-finish3d-picked-faces.md
+@@ -0,0 +1,41 @@
++## #4734 - 3D Finish keeps to its picked faces
++
++**What was decided.** A 3D Finish whose source is a face selection clips
++its path to the picked faces. The tool centre stays inside the footprint of
++the picked faces along the tool axis, grown by the tool radius. The path is
++still generated on the whole model, as before. The clip is the one that the
++area controls already use (`finish_clip::clip_path`). With area controls
++set, the tool centre must be inside the two areas.
++
++A selection that cannot limit the path gives a note and the whole-model
++path. The note starts with `3D Finish machines the whole model:` and names
++the reason. The cases are: no face in the selection (edges, vertices,
++sketch items), only faces that stand along the tool axis (their footprint
++has no area), and picks on more than one model.
++
++**Why.** The issue asks for the two results in these words: "The picked
++faces limit the path. If a pick cannot limit it, the op says so by name."
++The clip adds no new cut: each kept point is a point that the whole-model
++kernel made, so the gouge laws hold. The grow by the tool radius is the
++finish's own reach (the ball rides a wall with its centre a radius out),
++and it is the limit that the issue's "Done when" states.
++
++**Considered and dropped.**
++
++- Refuse a selection that cannot limit the path. Dropped: the issue asks
++  for a note, and projects with an edge selection on a 3D Finish generate
++  today. A refusal would stop them.
++- Limit the path by the contact point on the picked faces. Dropped: it
++  needs the contact facet of each path point from the kernel, which is new
++  algorithm work in `motion`. The centre clip gives the stated limit.
++- A band of one tool radius around a wall that stands along the tool axis.
++  Dropped for this fix: a region has no zero-area member to grow. The note
++  tells the user to pick the faces next to the wall or to set a boundary.
++- Facet index offsets for picks on two or more models. Dropped: the
++  rotary picks (#2848) set the one-model rule, and this fix keeps to it.
++- A load note for the full-depth slot cut (third point of the issue). Not
++  in "Done when"; not done here.
++
++**Cost to change later.** `operation/finish_picks.rs` holds the resolution
++and the footprint. A contact-point limit replaces `limit` and the clip call
++in the 3D Finish arm of `generate.rs`. No project-file field changes.

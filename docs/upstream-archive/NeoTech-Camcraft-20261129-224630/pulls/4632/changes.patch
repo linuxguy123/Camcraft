@@ -1,0 +1,1003 @@
+From 905466aebe01344bff243beddd12cc532d36b0b3 Mon Sep 17 00:00:00 2001
+From: tbrasselle <tbrasselle@gmail.com>
+Date: Sat, 28 Nov 2026 23:29:25 -0500
+Subject: [PATCH 1/4] perf(kernel): skip doomed STEP mesh sweeps
+
+When a STEP file's edge gaps already rule out the fine chord, start at the chord those gaps allow instead of spending the import budget on a pass that can only be refused. On passes that can replan finer, measure deviation only until a certified bound exceeds the tolerance minus the weld snap, so a doomed pass retreats in seconds; the final handed-out mesh still gets the full sweep and the same verdict.
+
+Rotor.STEP (3.7 MB): ~643 s -> 423 s, first failed sweep 126 s -> 13 s, final judged 5.98e-3 and 5,830,496 triangles unchanged. Two stages remain (first fine plan 75 s, final sweep 117 s), so the 300 s bound is not yet met; #4200 stays open.
+
+Refs #4200
+---
+ crates/geometry/src/step.rs              | 10 ++++++
+ crates/geometry/tests/step_edge_gap.rs   | 29 ++++++++++++++++
+ crates/kernel/src/machining_mesh.rs      | 18 +++++++++-
+ crates/kernel/src/mesh_deviation.rs      | 36 +++++++++++++++----
+ crates/kernel/tests/machining_mesh.rs    | 29 ++++++++++++++++
+ docs/decisions/4200-step-import-speed.md | 44 ++++++++++++++++++++++++
+ 6 files changed, 159 insertions(+), 7 deletions(-)
+ create mode 100644 docs/decisions/4200-step-import-speed.md
+
+diff --git a/crates/geometry/src/step.rs b/crates/geometry/src/step.rs
+index 6506247f30..280fa3f31b 100644
+--- a/crates/geometry/src/step.rs
++++ b/crates/geometry/src/step.rs
+@@ -134,6 +134,16 @@ fn read(data: &[u8], budget: usize, chord_cap: f64, keep_open: bool, assume_mm:
+     };
+     let mut chord = chord_cap;
+     let mut loosened = false;
++    // #4200: when the file's edge gaps already rule out the fine chord,
++    // start at the looser chord those gaps allow. A face whose edges lie
++    // farther off its surface than the chord cannot be meshed to the chord
++    // (#2976); meshing the fine pass first only spends the import budget
++    // to be refused and asked for this same looser chord.
++    if let Some(loose) = import.edge_gap.loose_chord_mm(chord) {
++        tracing::debug!("STEP edge gaps rule out {chord:.4} mm; meshing at {loose:.4} mm from the first pass");
++        chord = loose;
++        loosened = true;
++    }
+     let mut budget_coarsened = false;
+     'tries: for _ in 0..=COARSEN_TRIES {
+         let mut meshes: Vec<(String, MachiningMesh)> = Vec::new();
+diff --git a/crates/geometry/tests/step_edge_gap.rs b/crates/geometry/tests/step_edge_gap.rs
+index 6af50ccaa3..c62062c794 100644
+--- a/crates/geometry/tests/step_edge_gap.rs
++++ b/crates/geometry/tests/step_edge_gap.rs
+@@ -87,3 +87,32 @@ fn the_tracked_fixtures_keep_the_chord_cap() {
+         assert!(!m.loosened, "{file}");
+     }
+ }
++
++/// #4200: the reporter's 3.7 MB rotor file, imported through the whole
++/// model path, must finish inside the import watchdog's 300 s bound with
++/// its reduced-fidelity chord. The file is not in the repository: without
++/// `CAMCRAFT_ROTOR_STEP` the test prints that it skipped. The stage lines
++/// in the log show where the import spent its time.
++#[test]
++#[ignore = "geometry release lane: #4200 rotor import profile (set CAMCRAFT_ROTOR_STEP; cargo test --release -p camcraft-geometry -- --ignored)"]
++fn rotor_import_completes_inside_the_watchdog() {
++    let Ok(path) = std::env::var("CAMCRAFT_ROTOR_STEP") else {
++        println!("rotor import: skipped (set CAMCRAFT_ROTOR_STEP)");
++        return;
++    };
++    let Ok(data) = std::fs::read(&path) else {
++        println!("rotor import: skipped (no file at {path})");
++        return;
++    };
++    let t0 = std::time::Instant::now();
++    let m = step::parse(&data, BUDGET, CHORD).expect("the rotor model must import");
++    let t = t0.elapsed();
++    println!(
++        "rotor import: {} facets, chord {} mm, loosened={}, took {t:.1?}",
++        m.mesh.facets.len(),
++        m.chord_mm,
++        m.loosened
++    );
++    assert!(m.loosened, "the file's edge gaps rule out the fine chord");
++    assert!(t.as_secs() < 300, "import took {t:.1?}, past the 300 s watchdog bound");
++}
+diff --git a/crates/kernel/src/machining_mesh.rs b/crates/kernel/src/machining_mesh.rs
+index 7961d14df3..321068c45d 100644
+--- a/crates/kernel/src/machining_mesh.rs
++++ b/crates/kernel/src/machining_mesh.rs
+@@ -330,7 +330,23 @@ pub(crate) fn planned(
+             return Err(MeshRefusal::TooLarge(planned_tris));
+         }
+         let t_dev = std::time::Instant::now();
+-        let deviation = mesh_deviation::measure_within(&plan, record, tol_mm, stop).map_err(|e| match e {
++        // #4200: on a pass that can still replan finer, the exact figure is
++        // not needed: only whether the judged deviation passes the
++        // tolerance. Stop the sweep as soon as a certified bound passes the
++        // tolerance minus the weld snap: the replan and refusal branches
++        // below then take exactly the side the full sweep would, and the
++        // finer pass measures in full again. A pass sweep is byte-identical
++        // to the full one, so a handed-out mesh is judged the same.
++        let probe = {
++            let finer = (chord * PLAN_MARGIN).max(size * MIN_TOL_FRACTION);
++            chord == tol_mm && finer < chord
++        };
++        let deviation = if probe {
++            mesh_deviation::measure_probe(&plan, record, tol_mm, tol_mm - SNAP_MOVE_MM, stop)
++        } else {
++            mesh_deviation::measure_within(&plan, record, tol_mm, stop)
++        }
++        .map_err(|e| match e {
+             Unmeasured::Cancelled => MeshRefusal::TimedOut("measuring"),
+             other => MeshRefusal::Unmeasured(other),
+         })?;
+diff --git a/crates/kernel/src/mesh_deviation.rs b/crates/kernel/src/mesh_deviation.rs
+index 9481314a1d..b9c6db350e 100644
+--- a/crates/kernel/src/mesh_deviation.rs
++++ b/crates/kernel/src/mesh_deviation.rs
+@@ -102,16 +102,27 @@ fn point(s: &EvalSurface, uv_in: [f64; 2]) -> Option<P3> {
+ /// Measures every triangle of `plan` (see [`Deviation`]), adaptively tightening
+ /// between-sample continuous bounds up to `N = 32`.
+ pub fn measure(plan: &TessPlan, record: &brep::Brep, stop: &CancelToken) -> Result<Deviation, Unmeasured> {
+-    measure_inner(plan, record, None, stop)
++    measure_inner(plan, record, None, None, stop)
+ }
+ 
+ /// Measures every triangle of `plan`, refining sub-triangles only where needed
+ /// to decide whether the continuous deviation stays within `tol_mm`.
+ pub fn measure_within(plan: &TessPlan, record: &brep::Brep, tol_mm: f64, stop: &CancelToken) -> Result<Deviation, Unmeasured> {
+-    measure_inner(plan, record, Some(tol_mm), stop)
++    measure_inner(plan, record, Some(tol_mm), None, stop)
+ }
+ 
+-fn measure_inner(plan: &TessPlan, record: &brep::Brep, tol_mm: Option<f64>, stop: &CancelToken) -> Result<Deviation, Unmeasured> {
++/// [`measure_within`], stopping as soon as a certified bound passes
++/// `over_mm` (#4200): the caller only needs to know the deviation cannot
++/// stay within `tol_mm`, and a partial sweep decides that. The
++/// [`Deviation`] is then a partial one: `largest()` is a lower bound of the
++/// full figure, over `over_mm`, and every pass/fail test on it gives the
++/// full sweep's side. A sweep that never stops is byte-identical to
++/// [`measure_within`].
++pub fn measure_probe(plan: &TessPlan, record: &brep::Brep, tol_mm: f64, over_mm: f64, stop: &CancelToken) -> Result<Deviation, Unmeasured> {
++    measure_inner(plan, record, Some(tol_mm), Some(over_mm), stop)
++}
++
++fn measure_inner(plan: &TessPlan, record: &brep::Brep, tol_mm: Option<f64>, probe_over: Option<f64>, stop: &CancelToken) -> Result<Deviation, Unmeasured> {
+     let mut out = Deviation::default();
+     let mut worst = (0.0_f64, None);
+     let mut budget = MAX_REFINE_SAMPLES;
+@@ -133,7 +144,7 @@ fn measure_inner(plan: &TessPlan, record: &brep::Brep, tol_mm: Option<f64>, stop
+             .surface
+             .and_then(|i| plan.surfaces.get(i as usize))
+             .ok_or(Unmeasured::NoSurface { face: f.face })?;
+-        let (p, a, r, g, n) = face(f, s, analytic.filter(|_| has_analytic), tol_mm, &mut budget, stop)?;
++        let (p, a, r, g, n, stopped) = face(f, s, analytic.filter(|_| has_analytic), tol_mm, probe_over, &mut budget, stop)?;
+         out.parametric = out.parametric.max(p);
+         out.analytic = out.analytic.max(a);
+         out.projected = out.projected.max(r);
+@@ -142,6 +153,9 @@ fn measure_inner(plan: &TessPlan, record: &brep::Brep, tol_mm: Option<f64>, stop
+         if g > worst.0 || worst.1.is_none() {
+             worst = (g, Some(f.face));
+         }
++        if stopped || probe_over.is_some_and(|lim| out.gated > lim) {
++            break;
++        }
+     }
+     out.worst_face = worst.1;
+     Ok(out)
+@@ -276,9 +290,10 @@ fn face(
+     s: &EvalSurface,
+     analytic: Option<&brep::Surface>,
+     tol_mm: Option<f64>,
++    probe_over: Option<f64>,
+     budget: &mut usize,
+     stop: &CancelToken,
+-) -> Result<(f64, f64, f64, f64, usize), Unmeasured> {
++) -> Result<(f64, f64, f64, f64, usize, bool), Unmeasured> {
+     let (dom, starts) = (uv::domain(s), uv::Starts::default());
+     let mut nodes: Vec<(P3, [f64; 2], f64)> = Vec::with_capacity(f.uv.len());
+     for (k, uv_raw) in f.uv.iter().enumerate() {
+@@ -310,6 +325,7 @@ fn face(
+         None => FaceBoundCtx::Parametric { s, dom: &dom, starts: &starts, face: f.face },
+     };
+     let (mut pm, mut am, mut rm, mut n, mut running_gate) = (0.0_f64, 0.0_f64, 0.0_f64, 0usize, 0.0_f64);
++    let mut stopped = false;
+     let exact_analytic = analytic.is_some_and(analytic_is_exact);
+     let zero_pt = SamplePt { p: [0.0; 3], q: [0.0; 2], d: 0.0, exact: true };
+     for (ti, t) in f.triangles.iter().enumerate() {
+@@ -364,6 +380,10 @@ fn face(
+                 .ok_or(Unmeasured::NoPoint { face: f.face, uv: [0.0; 2] })?;
+             am = am.max(b);
+             running_gate = running_gate.max(b);
++            if probe_over.is_some_and(|lim| running_gate > lim) {
++                stopped = true;
++                break;
++            }
+             continue;
+         }
+         let mut acc = |tri| -> Result<(), Unmeasured> {
+@@ -379,6 +399,10 @@ fn face(
+                 }
+             }
+         }
++        if probe_over.is_some_and(|lim| running_gate > lim) {
++            stopped = true;
++            break;
++        }
+     }
+-    Ok((pm, am, rm, if analytic.is_some() { am } else { rm }, n))
++    Ok((pm, am, rm, if analytic.is_some() { am } else { rm }, n, stopped))
+ }
+diff --git a/crates/kernel/tests/machining_mesh.rs b/crates/kernel/tests/machining_mesh.rs
+index 359888439f..ec0a0ecedb 100644
+--- a/crates/kernel/tests/machining_mesh.rs
++++ b/crates/kernel/tests/machining_mesh.rs
+@@ -156,6 +156,35 @@ fn machining_mesh_is_watertight_and_within_tolerance() {
+     }
+ }
+ 
++/// #4200: `planned()` probes a pass it could replan. A probe sweep that
++/// never stops must hand back the full sweep's figure exactly; a sweep
++/// that stops must hand back a lower bound of it, over its limit. The
++/// replan and refusal branches then take the full sweep's side.
++#[test]
++fn a_probe_sweep_matches_the_full_sweep_on_a_pass_and_bounds_it_on_a_stop() {
++    let s = solid("Milling-test.step");
++    let record = &s.record;
++    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
++    for v in &record.vertices {
++        for (i, c) in v.point.into_iter().enumerate() {
++            lo[i] = lo[i].min(c);
++            hi[i] = hi[i].max(c);
++        }
++    }
++    let size = (0..3).map(|i| (hi[i] - lo[i]).powi(2)).sum::<f64>().sqrt();
++    let (plan, _stats) = solidcore_tess::plan(record, &MeshTolerance::chord(0.02), size)
++        .expect("Milling-test must plan at a 0.02 mm chord");
++    let stop = CancelToken::new();
++    let full = mesh_deviation::measure_within(&plan, record, 0.1, &stop).expect("the full sweep must measure every face");
++    let passed = mesh_deviation::measure_probe(&plan, record, 0.1, 0.05, &stop).expect("a probe that never stops must measure");
++    assert_eq!(passed, full, "a probe sweep that never stops must hand back the full figure");
++    let limit = full.largest() * 0.5;
++    let stopped = mesh_deviation::measure_probe(&plan, record, 0.1, limit, &stop).expect("a probe that stops must hand back its part");
++    assert!(stopped.largest() > limit, "the stop figure must be over its limit: {stopped:?}");
++    assert!(stopped.largest() <= full.largest(), "the stop figure must bound the full figure from below");
++    assert!(stopped.samples < full.samples, "the stop must spend less of the sweep: {} of {}", stopped.samples, full.samples);
++}
++
+ #[test]
+ fn a_bad_tolerance_or_a_spent_time_bound_is_refused_by_name() {
+     let s = solid("box.step");
+diff --git a/docs/decisions/4200-step-import-speed.md b/docs/decisions/4200-step-import-speed.md
+new file mode 100644
+index 0000000000..e5d2682688
+--- /dev/null
++++ b/docs/decisions/4200-step-import-speed.md
+@@ -0,0 +1,44 @@
++# #4200 - STEP import speed: no doomed mesh attempts
++
++## #4200 - STEP import speed: no doomed mesh attempts
++
++**What was decided.** Two changes, both keeping every verdict the same:
++
++1. `crates/geometry/src/step.rs::read()` starts at the looser chord the
++   file's edge gaps allow, when `EdgeGap::loose_chord_mm` says the fine
++   chord is ruled out. Before, the importer meshed the fine pass first,
++   waited for the refusal, and only then retried at the same looser chord
++   the gaps already implied.
++2. `crates/kernel/src/mesh_deviation.rs` gained `measure_probe`: a
++   `measure_within` sweep that stops as soon as a certified bound passes
++   a limit. `machining_mesh::planned()` uses it only on a pass that can
++   still replan finer, with the limit `tol_mm - SNAP_MOVE_MM`. The
++   replan branch needs only the boolean "the judged deviation is past the
++   tolerance", not the exact figure. The finer pass and the refusal
++   branch still measure in full, so every handed-out figure and every
++   refusal text is what the full sweep gives.
++
++**Why.** The rotor file (#4200) spent 547 s of its budget on a pass that
++could only be refused: a 234 s plan at the fine chord, then a ~272 s
++deviation sweep of that doomed plan. The edge gaps of the file rule out
++the fine chord before a single triangle is planned; the law (#2976)
++already retries at the looser chord after the refusal. The deviation
++sweeps are 88-95 M samples, about 15 per triangle; the replan decision
++does not need their exact figure.
++
++**Considered and dropped.**
++- Raising the 300 s import watchdog: the maintainer's bound, not ours to
++  move.
++- Speeding the sweep itself (position-only NURBS evaluation, per-face
++  parallelism): neither keeps the golden figures byte-identical
++  (shared refine budget makes results order-dependent; the pinned
++  solidcore evaluator gives no bitwise-safe position-only path).
++- Probing the last pass (replan impossible): the refusal text would
++  report a partial figure; the pinning tests hold the full one.
++- Probing `mesh_redivide`'s per-face measure: it needs the exact bound
++  to choose its candidates.
++
++**Cost to change later.** `measure_probe` is one extra entry point on
++`measure_inner`; dropping it returns `planned()` to one line. The
++pre-emptive loose start in `step.rs` is six lines before the tries loop;
++the refusal-driven retry stays as it was.
+
+From 9aabb2db7ee678901d28d342d2f41b57713cc9f6 Mon Sep 17 00:00:00 2001
+From: tbrasselle <tbrasselle@gmail.com>
+Date: Sun, 29 Nov 2026 00:36:41 -0500
+Subject: [PATCH 2/4] fix(kernel): stop the deviation probe on the exact
+ acceptance expression
+
+The old probe cutoff \	ol - snap\ was not equivalent to the caller's \ound + snap > tol\: at the rounding boundary the probe stopped while judged was exactly tol, so a partial deviation report could be handed out. Use the exact judged expression for every probe stop, and pin the boundary and an after-stop over-tolerance face.
+
+Refs #4200
+---
+ crates/kernel/src/machining_mesh.rs      | 16 ++++--
+ crates/kernel/src/mesh_deviation.rs      | 56 +++++++++++++-----
+ crates/kernel/tests/machining_mesh.rs    | 73 +++++++++++++++++++++++-
+ docs/decisions/4200-step-import-speed.md | 18 ++++--
+ 4 files changed, 135 insertions(+), 28 deletions(-)
+
+diff --git a/crates/kernel/src/machining_mesh.rs b/crates/kernel/src/machining_mesh.rs
+index 321068c45d..6295894fea 100644
+--- a/crates/kernel/src/machining_mesh.rs
++++ b/crates/kernel/src/machining_mesh.rs
+@@ -332,17 +332,21 @@ pub(crate) fn planned(
+         let t_dev = std::time::Instant::now();
+         // #4200: on a pass that can still replan finer, the exact figure is
+         // not needed: only whether the judged deviation passes the
+-        // tolerance. Stop the sweep as soon as a certified bound passes the
+-        // tolerance minus the weld snap: the replan and refusal branches
+-        // below then take exactly the side the full sweep would, and the
+-        // finer pass measures in full again. A pass sweep is byte-identical
+-        // to the full one, so a handed-out mesh is judged the same.
++        // tolerance. Stop the sweep on the exact acceptance expression,
++        // `bound + SNAP_MOVE_MM > tol_mm` (#4632): the replan and refusal
++        // branches below then take exactly the side the full sweep would,
++        // and the finer pass measures in full again. A pre-subtracted
++        // `tol_mm - SNAP_MOVE_MM` cutoff is not equivalent in floating
++        // point; at the rounding boundary it can stop the probe while
++        // `judged` is still exactly `tol_mm`, handing out a partial mesh.
++        // A pass sweep is byte-identical to the full one, so a handed-out
++        // mesh is judged the same.
+         let probe = {
+             let finer = (chord * PLAN_MARGIN).max(size * MIN_TOL_FRACTION);
+             chord == tol_mm && finer < chord
+         };
+         let deviation = if probe {
+-            mesh_deviation::measure_probe(&plan, record, tol_mm, tol_mm - SNAP_MOVE_MM, stop)
++            mesh_deviation::measure_probe(&plan, record, tol_mm, SNAP_MOVE_MM, stop)
+         } else {
+             mesh_deviation::measure_within(&plan, record, tol_mm, stop)
+         }
+diff --git a/crates/kernel/src/mesh_deviation.rs b/crates/kernel/src/mesh_deviation.rs
+index b9c6db350e..dba4e99b24 100644
+--- a/crates/kernel/src/mesh_deviation.rs
++++ b/crates/kernel/src/mesh_deviation.rs
+@@ -111,18 +111,44 @@ pub fn measure_within(plan: &TessPlan, record: &brep::Brep, tol_mm: f64, stop: &
+     measure_inner(plan, record, Some(tol_mm), None, stop)
+ }
+ 
+-/// [`measure_within`], stopping as soon as a certified bound passes
+-/// `over_mm` (#4200): the caller only needs to know the deviation cannot
+-/// stay within `tol_mm`, and a partial sweep decides that. The
+-/// [`Deviation`] is then a partial one: `largest()` is a lower bound of the
+-/// full figure, over `over_mm`, and every pass/fail test on it gives the
+-/// full sweep's side. A sweep that never stops is byte-identical to
+-/// [`measure_within`].
+-pub fn measure_probe(plan: &TessPlan, record: &brep::Brep, tol_mm: f64, over_mm: f64, stop: &CancelToken) -> Result<Deviation, Unmeasured> {
+-    measure_inner(plan, record, Some(tol_mm), Some(over_mm), stop)
++/// The probe's stop rule (#4632): the exact final acceptance expression,
++/// `bound + snap > tol`. The caller adds `snap` to `largest()` before it
++/// judges, so this predicate and that test agree bit for bit: a stopped
++/// probe always makes `judged > tol`, and the replan or refusal branch is
++/// never skipped for a partial sweep. Exposed so the rounding-boundary pin
++/// uses the production expression, not a copy of it.
++#[must_use]
++pub fn probe_is_over(bound: f64, tol: f64, snap: f64) -> bool {
++    bound + snap > tol
+ }
+ 
+-fn measure_inner(plan: &TessPlan, record: &brep::Brep, tol_mm: Option<f64>, probe_over: Option<f64>, stop: &CancelToken) -> Result<Deviation, Unmeasured> {
++/// The probe's stop data, carried through the sweep.
++#[derive(Clone, Copy)]
++struct ProbeStop {
++    tol: f64,
++    snap: f64,
++}
++
++impl ProbeStop {
++    fn is_over(self, bound: f64) -> bool {
++        probe_is_over(bound, self.tol, self.snap)
++    }
++}
++
++/// [`measure_within`], stopping as soon as the exact final acceptance
++/// expression holds for a certified bound: `bound + snap_mm > tol_mm`
++/// (#4200, #4632). `snap_mm` is the weld snap the caller adds before it
++/// judges; `probe_is_over` keeps this test and that addition in step. The
++/// caller only needs the boolean "the judged deviation is past the
++/// tolerance", and a partial sweep decides that. The [`Deviation`] is then
++/// a partial one: `largest()` is a lower bound of the full figure, and
++/// every judged test on it gives the full sweep's side. A sweep that never
++/// stops is byte-identical to [`measure_within`].
++pub fn measure_probe(plan: &TessPlan, record: &brep::Brep, tol_mm: f64, snap_mm: f64, stop: &CancelToken) -> Result<Deviation, Unmeasured> {
++    measure_inner(plan, record, Some(tol_mm), Some(ProbeStop { tol: tol_mm, snap: snap_mm }), stop)
++}
++
++fn measure_inner(plan: &TessPlan, record: &brep::Brep, tol_mm: Option<f64>, probe: Option<ProbeStop>, stop: &CancelToken) -> Result<Deviation, Unmeasured> {
+     let mut out = Deviation::default();
+     let mut worst = (0.0_f64, None);
+     let mut budget = MAX_REFINE_SAMPLES;
+@@ -144,7 +170,7 @@ fn measure_inner(plan: &TessPlan, record: &brep::Brep, tol_mm: Option<f64>, prob
+             .surface
+             .and_then(|i| plan.surfaces.get(i as usize))
+             .ok_or(Unmeasured::NoSurface { face: f.face })?;
+-        let (p, a, r, g, n, stopped) = face(f, s, analytic.filter(|_| has_analytic), tol_mm, probe_over, &mut budget, stop)?;
++        let (p, a, r, g, n, stopped) = face(f, s, analytic.filter(|_| has_analytic), tol_mm, probe, &mut budget, stop)?;
+         out.parametric = out.parametric.max(p);
+         out.analytic = out.analytic.max(a);
+         out.projected = out.projected.max(r);
+@@ -153,7 +179,7 @@ fn measure_inner(plan: &TessPlan, record: &brep::Brep, tol_mm: Option<f64>, prob
+         if g > worst.0 || worst.1.is_none() {
+             worst = (g, Some(f.face));
+         }
+-        if stopped || probe_over.is_some_and(|lim| out.gated > lim) {
++        if stopped || probe.is_some_and(|p| p.is_over(out.gated)) {
+             break;
+         }
+     }
+@@ -290,7 +316,7 @@ fn face(
+     s: &EvalSurface,
+     analytic: Option<&brep::Surface>,
+     tol_mm: Option<f64>,
+-    probe_over: Option<f64>,
++    probe: Option<ProbeStop>,
+     budget: &mut usize,
+     stop: &CancelToken,
+ ) -> Result<(f64, f64, f64, f64, usize, bool), Unmeasured> {
+@@ -380,7 +406,7 @@ fn face(
+                 .ok_or(Unmeasured::NoPoint { face: f.face, uv: [0.0; 2] })?;
+             am = am.max(b);
+             running_gate = running_gate.max(b);
+-            if probe_over.is_some_and(|lim| running_gate > lim) {
++            if probe.is_some_and(|p| p.is_over(running_gate)) {
+                 stopped = true;
+                 break;
+             }
+@@ -399,7 +425,7 @@ fn face(
+                 }
+             }
+         }
+-        if probe_over.is_some_and(|lim| running_gate > lim) {
++        if probe.is_some_and(|p| p.is_over(running_gate)) {
+             stopped = true;
+             break;
+         }
+diff --git a/crates/kernel/tests/machining_mesh.rs b/crates/kernel/tests/machining_mesh.rs
+index ec0a0ecedb..253f8e9eba 100644
+--- a/crates/kernel/tests/machining_mesh.rs
++++ b/crates/kernel/tests/machining_mesh.rs
+@@ -179,12 +179,83 @@ fn a_probe_sweep_matches_the_full_sweep_on_a_pass_and_bounds_it_on_a_stop() {
+     let passed = mesh_deviation::measure_probe(&plan, record, 0.1, 0.05, &stop).expect("a probe that never stops must measure");
+     assert_eq!(passed, full, "a probe sweep that never stops must hand back the full figure");
+     let limit = full.largest() * 0.5;
+-    let stopped = mesh_deviation::measure_probe(&plan, record, 0.1, limit, &stop).expect("a probe that stops must hand back its part");
++    // #4632: the fourth argument is the snap added before judging, not the
++    // old cutoff. `tol - snap` is the same cutoff, so this stop is unchanged.
++    let stopped = mesh_deviation::measure_probe(&plan, record, 0.1, 0.1 - limit, &stop).expect("a probe that stops must hand back its part");
+     assert!(stopped.largest() > limit, "the stop figure must be over its limit: {stopped:?}");
+     assert!(stopped.largest() <= full.largest(), "the stop figure must bound the full figure from below");
+     assert!(stopped.samples < full.samples, "the stop must spend less of the sweep: {} of {}", stopped.samples, full.samples);
+ }
+ 
++/// #4632: `bound > tol - snap` and `bound + snap > tol` are not equivalent
++/// in floating point. At this boundary the old stop test fired, but
++/// `bound + snap` rounded to exactly `tol`, so `judged > tol` was false and
++/// the replan branch was skipped: a mesh with a partial deviation report
++/// could be handed out. The production predicate must not stop here.
++#[test]
++fn a_probe_must_not_stop_at_the_snap_rounding_boundary() {
++    let tol = 1.0_f64;
++    let snap = camcraft_kernel::mesh_weld::SNAP_MOVE_MM;
++    let cutoff = tol - snap; // 0.999999998267949164
++    let boundary = f64::from_bits(cutoff.to_bits() + 1); // 0.999999998267949275
++    assert!(boundary > cutoff, "the boundary is one ULP past the old cutoff");
++    assert_eq!(boundary + snap, tol, "the old judged test saw exactly the tolerance");
++    assert!(
++        !mesh_deviation::probe_is_over(boundary, tol, snap),
++        "the exact stop predicate must not stop at the rounding boundary"
++    );
++    assert!(
++        mesh_deviation::probe_is_over(tol + snap, tol, snap),
++        "a bound past tolerance must still stop the probe"
++    );
++}
++
++/// #4632: a face whose bound sits exactly at the tolerance, with a snap
++/// too small to change its judged figure, must not stop the probe. It must
++/// keep going to a later face whose deviation is over tolerance and stop
++/// there, with a judged figure that actually exceeds the tolerance.
++#[test]
++fn a_probe_keeps_going_to_an_over_tolerance_face_after_a_boundary_face() {
++    let s = solid("box.step");
++    let (plan, _) = solidcore_tess::plan(&s.record, &MeshTolerance::chord(TOL), 1.8)
++        .expect("box.step must plan at the app chord");
++    let mut at_tol = s.record.clone();
++    offset_plane(&mut at_tol, 0, 0.1);
++    // Measure face 0 with a loose tolerance so refinement cannot move its
++    // bound; that bound becomes this probe's tolerance.
++    let tol = mesh_deviation::measure_within(&plan, &at_tol, 10.0, &CancelToken::new())
++        .expect("boundary face must measure")
++        .largest();
++    let snap = tol * 2f64.powi(-60); // far below half an ULP of `tol`
++    assert_eq!(tol + snap, tol, "the snap must not change the judged figure");
++    assert!(!mesh_deviation::probe_is_over(tol, tol, snap), "the boundary face must not stop the probe");
++
++    let mut over = at_tol.clone();
++    offset_plane(&mut over, 5, 0.4);
++    let d = mesh_deviation::measure_probe(&plan, &over, tol, snap, &CancelToken::new())
++        .expect("the probe must measure");
++    assert!(d.largest() > tol, "the later face must stop the probe: {d:?}");
++    assert!(mesh_deviation::probe_is_over(d.largest(), tol, snap));
++    assert_eq!(d.worst_face, Some(5), "the probe must reach the over-tolerance face");
++}
++
++/// Move one face's plane along its normal by `mm`, leaving the plan and the
++/// other record faces untouched (the analytic measure reads the record).
++fn offset_plane(record: &mut solidcore_record::brep::Brep, face: usize, mm: f64) {
++    let solidcore_record::brep::Surface::Plane { origin, u_axis, v_axis } = &mut record.faces[face].surface else {
++        panic!("box.step face {face} is not a plane")
++    };
++    let n = [
++        u_axis[1] * v_axis[2] - u_axis[2] * v_axis[1],
++        u_axis[2] * v_axis[0] - u_axis[0] * v_axis[2],
++        u_axis[0] * v_axis[1] - u_axis[1] * v_axis[0],
++    ];
++    let len = n.iter().map(|c| c * c).sum::<f64>().sqrt();
++    for i in 0..3 {
++        origin[i] += n[i] * mm / len;
++    }
++}
++
+ #[test]
+ fn a_bad_tolerance_or_a_spent_time_bound_is_refused_by_name() {
+     let s = solid("box.step");
+diff --git a/docs/decisions/4200-step-import-speed.md b/docs/decisions/4200-step-import-speed.md
+index e5d2682688..6d48e4b105 100644
+--- a/docs/decisions/4200-step-import-speed.md
++++ b/docs/decisions/4200-step-import-speed.md
+@@ -10,17 +10,23 @@
+    waited for the refusal, and only then retried at the same looser chord
+    the gaps already implied.
+ 2. `crates/kernel/src/mesh_deviation.rs` gained `measure_probe`: a
+-   `measure_within` sweep that stops as soon as a certified bound passes
+-   a limit. `machining_mesh::planned()` uses it only on a pass that can
+-   still replan finer, with the limit `tol_mm - SNAP_MOVE_MM`. The
+-   replan branch needs only the boolean "the judged deviation is past the
++   `measure_within` sweep that stops as soon as a certified bound makes the
++   exact final acceptance expression `bound + SNAP_MOVE_MM > tol_mm` true.
++   `machining_mesh::planned()` uses it only on a pass that can still replan
++   finer. The tolerance and the snap are passed through; the stop test uses
++   the same expression as the caller's `judged` check (#4632). A
++   pre-subtracted `tol_mm - SNAP_MOVE_MM` cutoff was dropped: it is not
++   equivalent in floating point and could stop the probe while `judged` was
++   still exactly the tolerance, handing out a partial report. The replan
++   branch needs only the boolean "the judged deviation is past the
+    tolerance", not the exact figure. The finer pass and the refusal
+    branch still measure in full, so every handed-out figure and every
+    refusal text is what the full sweep gives.
+ 
+ **Why.** The rotor file (#4200) spent 547 s of its budget on a pass that
+-could only be refused: a 234 s plan at the fine chord, then a ~272 s
+-deviation sweep of that doomed plan. The edge gaps of the file rule out
++could only be refused: a 234 s plan at the fine chord, then a ~126 s
++deviation sweep of that doomed plan (the measured before figure in the
++PR #4632 readings table). The edge gaps of the file rule out
+ the fine chord before a single triangle is planned; the law (#2976)
+ already retries at the looser chord after the refusal. The deviation
+ sweeps are 88-95 M samples, about 15 per triangle; the replan decision
+
+From c89d1577fd91b7a4e3a58afdeda39e42b5d51128 Mon Sep 17 00:00:00 2001
+From: NeoTech <168627+NeoTech@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 11:37:37 +0000
+Subject: [PATCH 3/4] fix(geometry): mesh the first STEP pass at the chord cap;
+ refuse a bad cap
+
+Maintainer requirements of PR #4632 (comment 7254758752):
+
+- Drop the early loose start. EdgeGap::widest_mm is an upper estimate
+  (raised_edge_gap divides by 1.5, the reader raises some edges by 3), and
+  the fine pass can refuse for a reason that does not loosen. The early
+  start could import at reduced accuracy a file that main meshes at the
+  cap or refuses. The first pass is now always at chord_cap.
+- Refuse a chord_cap that is not a finite positive length before any
+  pass; loose_chord_mm gives no looser chord for such a chord.
+- Remove the rotor watchdog test: it passed with no import when the file
+  was missing and failed when it was present.
+- Correct the decision file: verdicts, time figures.
+
+Pins: the_first_pass_is_at_the_chord_cap_and_only_its_refusal_loosens,
+a_chord_cap_that_is_not_a_finite_positive_length_is_refused,
+a_looser_mesh_needs_a_stated_tolerance_and_a_gap_over_the_chord.
+
+Refs #4200
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/geometry/src/step.rs              |  22 +++--
+ crates/geometry/tests/step_edge_gap.rs   | 113 +++++++++++++++++------
+ crates/kernel/src/step_edge_gap.rs       |   8 ++
+ docs/decisions/4200-step-import-speed.md |  98 +++++++++++++-------
+ 4 files changed, 170 insertions(+), 71 deletions(-)
+
+diff --git a/crates/geometry/src/step.rs b/crates/geometry/src/step.rs
+index 280fa3f31b..ace4e130e1 100644
+--- a/crates/geometry/src/step.rs
++++ b/crates/geometry/src/step.rs
+@@ -110,6 +110,15 @@ fn read(data: &[u8], budget: usize, chord_cap: f64, keep_open: bool, assume_mm:
+     use camcraft_kernel::solidcore_impl::SolidcoreKernel;
+     use camcraft_kernel::solidcore_step::import_step_model_assuming;
+ 
++    // #4632: the chord cap is checked before any pass and any loosening, so
++    // no later rule (the edge-gap chord, the budget coarsening) can turn a
++    // bad request into a mesh.
++    if !(chord_cap.is_finite() && chord_cap > 0.0) {
++        return Err(StepError::Refused(format!(
++            "STEP import: the mesh tolerance {chord_cap} mm is refused (not a finite positive length)"
++        )));
++    }
++
+     let stop = camcraft_kernel::CancelToken::new();
+     let _watch = crate::kernel_import::Watchdog::start(stop.clone(), "STEP import");
+     let t_import = std::time::Instant::now();
+@@ -132,18 +141,11 @@ fn read(data: &[u8], budget: usize, chord_cap: f64, keep_open: bool, assume_mm:
+         }
+         _ => None,
+     };
++    // The first pass is always at `chord_cap` (#4632): the edge-gap figure
++    // is an upper estimate, so only a refusal of the fine pass loosens the
++    // chord. A file that the fine pass meshes or refuses keeps that verdict.
+     let mut chord = chord_cap;
+     let mut loosened = false;
+-    // #4200: when the file's edge gaps already rule out the fine chord,
+-    // start at the looser chord those gaps allow. A face whose edges lie
+-    // farther off its surface than the chord cannot be meshed to the chord
+-    // (#2976); meshing the fine pass first only spends the import budget
+-    // to be refused and asked for this same looser chord.
+-    if let Some(loose) = import.edge_gap.loose_chord_mm(chord) {
+-        tracing::debug!("STEP edge gaps rule out {chord:.4} mm; meshing at {loose:.4} mm from the first pass");
+-        chord = loose;
+-        loosened = true;
+-    }
+     let mut budget_coarsened = false;
+     'tries: for _ in 0..=COARSEN_TRIES {
+         let mut meshes: Vec<(String, MachiningMesh)> = Vec::new();
+diff --git a/crates/geometry/tests/step_edge_gap.rs b/crates/geometry/tests/step_edge_gap.rs
+index c62062c794..799a717c62 100644
+--- a/crates/geometry/tests/step_edge_gap.rs
++++ b/crates/geometry/tests/step_edge_gap.rs
+@@ -8,7 +8,8 @@
+ //! whose top is a B-spline tilted by the gap while its top edges stay flat.
+ //! Provenance: our own fixtures, written from ISO 10303-21/-42.
+ //!
+-//! Gate map (#2976): covers camcraft_geometry::step (the looser mesh).
++//! Gate map (#2976, #4632): covers camcraft_geometry::step (the looser mesh,
++//! the first pass at the chord cap, the chord cap guard).
+ 
+ #![cfg(not(target_arch = "wasm32"))]
+ 
+@@ -88,31 +89,89 @@ fn the_tracked_fixtures_keep_the_chord_cap() {
+     }
+ }
+ 
+-/// #4200: the reporter's 3.7 MB rotor file, imported through the whole
+-/// model path, must finish inside the import watchdog's 300 s bound with
+-/// its reduced-fidelity chord. The file is not in the repository: without
+-/// `CAMCRAFT_ROTOR_STEP` the test prints that it skipped. The stage lines
+-/// in the log show where the import spent its time.
++/// #4632: the first pass is always at the chord cap, and only its refusal
++/// loosens the chord. The fixture's widest edge gap is 0.018 mm and it
++/// states 0.010 mm, so its edge-gap chord is 0.02 mm. Under the gap the fine
++/// pass is refused and the import loosens; at or over the gap the fine pass
++/// meshes and keeps the cap. The chords that the mesher planned at, read
++/// from its `plan made` debug lines, show the order: the cap first, then
++/// the edge-gap chord. The removed early start planned at 0.02 mm first,
++/// without the fine pass.
+ #[test]
+-#[ignore = "geometry release lane: #4200 rotor import profile (set CAMCRAFT_ROTOR_STEP; cargo test --release -p camcraft-geometry -- --ignored)"]
+-fn rotor_import_completes_inside_the_watchdog() {
+-    let Ok(path) = std::env::var("CAMCRAFT_ROTOR_STEP") else {
+-        println!("rotor import: skipped (set CAMCRAFT_ROTOR_STEP)");
+-        return;
+-    };
+-    let Ok(data) = std::fs::read(&path) else {
+-        println!("rotor import: skipped (no file at {path})");
+-        return;
+-    };
+-    let t0 = std::time::Instant::now();
+-    let m = step::parse(&data, BUDGET, CHORD).expect("the rotor model must import");
+-    let t = t0.elapsed();
+-    println!(
+-        "rotor import: {} facets, chord {} mm, loosened={}, took {t:.1?}",
+-        m.mesh.facets.len(),
+-        m.chord_mm,
+-        m.loosened
+-    );
+-    assert!(m.loosened, "the file's edge gaps rule out the fine chord");
+-    assert!(t.as_secs() < 300, "import took {t:.1?}, past the 300 s watchdog bound");
++fn the_first_pass_is_at_the_chord_cap_and_only_its_refusal_loosens() {
++    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/models/edge_gap/edge_gap_018_stated_010.step");
++    let data = std::fs::read(&path).expect("fixture");
++    for cap in [0.005, 0.0179] {
++        let (got, planned) = planned_chords(|| step::parse_open(&data, BUDGET, cap));
++        let m = got.unwrap_or_else(|e| panic!("{cap}: {e}"));
++        assert!((m.chord_mm - 0.02).abs() <= 1e-12 && m.loosened, "{cap}: chord {} loosened {}", m.chord_mm, m.loosened);
++        assert!(m.notes.first().is_some_and(|n| n.ends_with("reduced accuracy (0.020 mm).")), "{cap}: {:?}", m.notes);
++        assert_eq!(planned.first().map(|c| c.to_bits()), Some(cap.to_bits()), "{cap}: the fine pass comes first: {planned:?}");
++        assert_eq!(planned.last().map(|c| c.to_bits()), Some(0.02_f64.to_bits()), "{cap}: {planned:?}");
++    }
++    for cap in [0.018, 0.019, 0.02] {
++        let (got, planned) = planned_chords(|| step::parse_open(&data, BUDGET, cap));
++        assert!(planned.iter().all(|c| *c <= cap), "{cap}: never planned over the cap: {planned:?}");
++        let m = got.unwrap_or_else(|e| panic!("{cap}: {e}"));
++        assert_eq!(m.chord_mm.to_bits(), cap.to_bits(), "{cap}: chord {}", m.chord_mm);
++        assert!(!m.loosened && !m.file_tolerance, "{cap}");
++        assert!(m.deviation_mm <= cap, "{cap}: deviation {}", m.deviation_mm);
++        assert!(!m.notes.iter().any(|n| n.contains("reduced accuracy")), "{cap}: {:?}", m.notes);
++    }
++}
++
++/// #4632: a chord cap that is not a finite positive length is refused by
++/// name before any pass, in each entry point. Before the guard, the early
++/// loose start meshed such a request at 0.02 mm.
++#[test]
++fn a_chord_cap_that_is_not_a_finite_positive_length_is_refused() {
++    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/models/edge_gap/edge_gap_018_stated_010.step");
++    let data = std::fs::read(&path).expect("fixture");
++    for cap in [0.0, -0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
++        for (entry, got) in [
++            ("parse", step::parse(&data, BUDGET, cap)),
++            ("parse_open", step::parse_open(&data, BUDGET, cap)),
++            ("parse_open_assuming", step::parse_open_assuming(&data, BUDGET, cap, Some(1.0))),
++        ] {
++            match got {
++                Ok(m) => panic!("{entry} {cap}: meshed at {} mm", m.chord_mm),
++                Err(StepError::Refused(s)) => {
++                    assert!(s.contains("is refused (not a finite positive length)"), "{entry} {cap}: {s}")
++                }
++                Err(e) => panic!("{entry} {cap}: {e}"),
++            }
++        }
++    }
++}
++
++/// The result of `run` and the chords (mm) that the mesher planned at, in
++/// order, from its `plan made` debug lines on this thread.
++fn planned_chords<T>(run: impl FnOnce() -> T) -> (T, Vec<f64>) {
++    use std::sync::{Arc, Mutex};
++    #[derive(Clone)]
++    struct Buf(Arc<Mutex<Vec<u8>>>);
++    impl std::io::Write for Buf {
++        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
++            self.0.lock().expect("log buffer").extend_from_slice(b);
++            Ok(b.len())
++        }
++        fn flush(&mut self) -> std::io::Result<()> {
++            Ok(())
++        }
++    }
++    let buf = Buf(Arc::new(Mutex::new(Vec::new())));
++    let sink = buf.clone();
++    let subscriber = tracing_subscriber::fmt()
++        .with_max_level(tracing::Level::DEBUG)
++        .with_ansi(false)
++        .with_writer(move || sink.clone())
++        .finish();
++    let out = tracing::subscriber::with_default(subscriber, run);
++    let text = String::from_utf8(buf.0.lock().expect("log buffer").clone()).expect("utf-8 log");
++    let chords = text
++        .lines()
++        .filter(|l| l.contains("plan made"))
++        .filter_map(|l| l.split_once("chord ")?.1.split_once(" mm")?.0.parse::<f64>().ok())
++        .collect();
++    (out, chords)
+ }
+diff --git a/crates/kernel/src/step_edge_gap.rs b/crates/kernel/src/step_edge_gap.rs
+index a192771932..8eba9e336b 100644
+--- a/crates/kernel/src/step_edge_gap.rs
++++ b/crates/kernel/src/step_edge_gap.rs
+@@ -105,6 +105,11 @@ impl EdgeGap {
+     /// looser tolerance is not coarser than `chord_mm`.
+     #[must_use]
+     pub fn loose_chord_mm(&self, chord_mm: f64) -> Option<f64> {
++        // #4632: a chord that is not a finite positive length gets no looser
++        // chord: the mesher refuses it by name.
++        if !(chord_mm.is_finite() && chord_mm > 0.0) {
++            return None;
++        }
+         let s = self.cap.stated_mm?;
+         let loose = (STATED_FACTOR * s).min(EDGE_GAP_LIMIT_MM);
+         let explains = self.widest_mm.is_finite() && self.widest_mm > chord_mm;
+@@ -217,6 +222,9 @@ mod tests {
+         assert_eq!(gap(Some(1e-6), 0.009).loose_chord_mm(0.005), None);
+         assert_eq!(gap(Some(0.01), 0.015).loose_chord_mm(0.02), None);
+         assert_eq!(gap(Some(0.01), f64::NAN).loose_chord_mm(0.005), None);
++        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
++            assert_eq!(gap(Some(0.01), 0.015).loose_chord_mm(bad), None, "{bad}");
++        }
+         assert_eq!(
+             gap(Some(0.01), 0.01507).loose_note(0.02),
+             "This file's edges sit up to 0.015 mm off their surfaces. The file states a tolerance of 0.010 mm. \
+diff --git a/docs/decisions/4200-step-import-speed.md b/docs/decisions/4200-step-import-speed.md
+index 6d48e4b105..78c1016571 100644
+--- a/docs/decisions/4200-step-import-speed.md
++++ b/docs/decisions/4200-step-import-speed.md
+@@ -1,50 +1,80 @@
+-# #4200 - STEP import speed: no doomed mesh attempts
++# #4200 - STEP import speed: no doomed deviation sweep
+ 
+-## #4200 - STEP import speed: no doomed mesh attempts
++**What was decided.** One speed change, which keeps the verdict of every
++pass; and one guard on the input:
+ 
+-**What was decided.** Two changes, both keeping every verdict the same:
+-
+-1. `crates/geometry/src/step.rs::read()` starts at the looser chord the
+-   file's edge gaps allow, when `EdgeGap::loose_chord_mm` says the fine
+-   chord is ruled out. Before, the importer meshed the fine pass first,
+-   waited for the refusal, and only then retried at the same looser chord
+-   the gaps already implied.
+-2. `crates/kernel/src/mesh_deviation.rs` gained `measure_probe`: a
++1. `crates/kernel/src/mesh_deviation.rs` gained `measure_probe`: a
+    `measure_within` sweep that stops as soon as a certified bound makes the
+    exact final acceptance expression `bound + SNAP_MOVE_MM > tol_mm` true.
+    `machining_mesh::planned()` uses it only on a pass that can still replan
+-   finer. The tolerance and the snap are passed through; the stop test uses
+-   the same expression as the caller's `judged` check (#4632). A
+-   pre-subtracted `tol_mm - SNAP_MOVE_MM` cutoff was dropped: it is not
+-   equivalent in floating point and could stop the probe while `judged` was
+-   still exactly the tolerance, handing out a partial report. The replan
+-   branch needs only the boolean "the judged deviation is past the
+-   tolerance", not the exact figure. The finer pass and the refusal
+-   branch still measure in full, so every handed-out figure and every
+-   refusal text is what the full sweep gives.
+-
+-**Why.** The rotor file (#4200) spent 547 s of its budget on a pass that
+-could only be refused: a 234 s plan at the fine chord, then a ~126 s
+-deviation sweep of that doomed plan (the measured before figure in the
+-PR #4632 readings table). The edge gaps of the file rule out
+-the fine chord before a single triangle is planned; the law (#2976)
+-already retries at the looser chord after the refusal. The deviation
+-sweeps are 88-95 M samples, about 15 per triangle; the replan decision
+-does not need their exact figure.
++   finer. The stop test is the same expression as the caller's `judged`
++   check (#4632). A pre-subtracted `tol_mm - SNAP_MOVE_MM` cutoff was
++   dropped: it is not equivalent in floating point and could stop the probe
++   while `judged` was still exactly the tolerance. A sweep that does not
++   stop is the full sweep. A stopped sweep always takes the replan branch,
++   and the finer pass measures in full. The handed-out mesh and its figures
++   are what the full sweep gives. A refusal text can name a partial figure
++   only where the replan is not possible because the largest figure is not
++   finite.
++2. `crates/geometry/src/step.rs::read()` refuses a `chord_cap` that is not a
++   finite positive length before any pass, and `EdgeGap::loose_chord_mm`
++   gives no looser chord for such a chord. Before, the early loose start
++   could turn a chord of 0, -1 or -inf into a mesh at 0.02 mm (review of
++   #4632).
++
++**Dropped: the early loose start (maintainer requirement 1 on #4632).** The
++first version of this PR started the import at the edge-gap chord when
++`EdgeGap::loose_chord_mm(chord_cap)` was `Some`, without the fine pass. This
++cannot be proven to keep the verdict of `main`, and two cases show that it
++does not:
++
++- `EdgeGap::widest_mm` is an upper estimate. `raised_edge_gap` divides a
++  raised edge tolerance by 1.5, but the reader raises some edges by a margin
++  of 3. Thus the figure can be two times the real gap. A file whose real gap
++  is under the chord can have `widest_mm` over it. `main` meshes such a file
++  at the fine chord; the early start meshed it at reduced accuracy.
++- The fine pass can refuse a solid for a reason that does not loosen
++  (`Lenient`, `EdgeNotSampled`, `FaceLeftOut` without `keep_open`,
++  `NotWatertight`, `Volume`, `TooLarge`), or go over the facet budget, before
++  a loosening refusal. `main` then refuses, or coarsens for the budget. The
++  early start skipped that pass and could import the file at reduced
++  accuracy.
++
++The importer now meshes the first pass at `chord_cap` always. Only a
++`FaceCapped`, `EdgeCapped` or `Deviation` refusal of a pass loosens the
++chord, as on `main` (#2976). The default-lane tests in
++`crates/geometry/tests/step_edge_gap.rs` pin this on the checked-in
++fixture `edge_gap/edge_gap_018_stated_010.step`.
++
++**Why the probe.** On the reporter's rotor file (#4200, not in the
++repository), the deviation sweep of the first fine plan took about 126 s, and
++the probe stopped it after 13.4 s (the contributor's readings, Windows x64
++release). The replan decision needs only "the judged deviation is over the
++tolerance", not the exact figure. The deviation sweeps are 88-95 M samples,
++about 15 per triangle.
++
++**Time figures.** The contributor measured the rotor at about 643 s before
++and 423.6 s after, with the early loose start and the probe together. The
++early start is now dropped, so the rotor time of this head is not measured.
++It is more than 423.6 s and less than about 643 s. The rotor stays over the
++300 s watchdog bound, and #4200 stays open.
+ 
+ **Considered and dropped.**
++- The early loose start: see above.
+ - Raising the 300 s import watchdog: the maintainer's bound, not ours to
+   move.
+ - Speeding the sweep itself (position-only NURBS evaluation, per-face
+-  parallelism): neither keeps the golden figures byte-identical
+-  (shared refine budget makes results order-dependent; the pinned
+-  solidcore evaluator gives no bitwise-safe position-only path).
++  parallelism): neither keeps the golden figures byte-identical.
+ - Probing the last pass (replan impossible): the refusal text would
+   report a partial figure; the pinning tests hold the full one.
+ - Probing `mesh_redivide`'s per-face measure: it needs the exact bound
+   to choose its candidates.
++- The rotor watchdog test (`rotor_import_completes_inside_the_watchdog`):
++  removed. Without the file it passed with no import, and with the file it
++  failed. The known-fail marker does not accept a geometry binary as its
++  target. The rotor readings stay in the PR body; the kernel bench row
++  `rotor_step_profile_bench` still reads the file when it is given.
+ 
+ **Cost to change later.** `measure_probe` is one extra entry point on
+-`measure_inner`; dropping it returns `planned()` to one line. The
+-pre-emptive loose start in `step.rs` is six lines before the tries loop;
+-the refusal-driven retry stays as it was.
++`measure_inner`; dropping it returns `planned()` to one line. The chord guard
++is one check at the top of `read()`.
+
+From 2590b162842291904f815cc3d96a722f00474bfa Mon Sep 17 00:00:00 2001
+From: NeoTech <168627+NeoTech@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 13:22:00 +0000
+Subject: [PATCH 4/4] test(geometry): capture the planned chords with one
+ global subscriber
+
+A scoped subscriber missed the mesher's debug lines when the other tests
+of the binary ran in parallel (quick gate step 'geometry suites:
+step_edge_gap'). One global subscriber now writes each line into a buffer
+of the thread that emits it.
+
+Refs #4200
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/geometry/tests/step_edge_gap.rs | 44 +++++++++++++++++---------
+ 1 file changed, 29 insertions(+), 15 deletions(-)
+
+diff --git a/crates/geometry/tests/step_edge_gap.rs b/crates/geometry/tests/step_edge_gap.rs
+index 799a717c62..f1f8f48001 100644
+--- a/crates/geometry/tests/step_edge_gap.rs
++++ b/crates/geometry/tests/step_edge_gap.rs
+@@ -145,29 +145,43 @@ fn a_chord_cap_that_is_not_a_finite_positive_length_is_refused() {
+ }
+ 
+ /// The result of `run` and the chords (mm) that the mesher planned at, in
+-/// order, from its `plan made` debug lines on this thread.
++/// order, from its `plan made` debug lines on this thread. One global
++/// subscriber writes each line into a buffer of the thread that emits it:
++/// a scoped subscriber missed the lines when the other tests of this binary
++/// ran in parallel (the callsite interest is global).
+ fn planned_chords<T>(run: impl FnOnce() -> T) -> (T, Vec<f64>) {
+-    use std::sync::{Arc, Mutex};
+-    #[derive(Clone)]
+-    struct Buf(Arc<Mutex<Vec<u8>>>);
+-    impl std::io::Write for Buf {
++    use std::cell::RefCell;
++    use std::sync::OnceLock;
++    thread_local! {
++        static CAPTURE: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
++    }
++    struct ThreadBuf;
++    impl std::io::Write for ThreadBuf {
+         fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+-            self.0.lock().expect("log buffer").extend_from_slice(b);
++            CAPTURE.with(|c| {
++                if let Some(v) = c.borrow_mut().as_mut() {
++                    v.extend_from_slice(b);
++                }
++            });
+             Ok(b.len())
+         }
+         fn flush(&mut self) -> std::io::Result<()> {
+             Ok(())
+         }
+     }
+-    let buf = Buf(Arc::new(Mutex::new(Vec::new())));
+-    let sink = buf.clone();
+-    let subscriber = tracing_subscriber::fmt()
+-        .with_max_level(tracing::Level::DEBUG)
+-        .with_ansi(false)
+-        .with_writer(move || sink.clone())
+-        .finish();
+-    let out = tracing::subscriber::with_default(subscriber, run);
+-    let text = String::from_utf8(buf.0.lock().expect("log buffer").clone()).expect("utf-8 log");
++    static INIT: OnceLock<()> = OnceLock::new();
++    INIT.get_or_init(|| {
++        let subscriber = tracing_subscriber::fmt()
++            .with_max_level(tracing::Level::DEBUG)
++            .with_ansi(false)
++            .with_writer(|| ThreadBuf)
++            .finish();
++        tracing::subscriber::set_global_default(subscriber).expect("one global subscriber in this test binary");
++    });
++    CAPTURE.with(|c| *c.borrow_mut() = Some(Vec::new()));
++    let out = run();
++    let bytes = CAPTURE.with(|c| c.borrow_mut().take()).unwrap_or_default();
++    let text = String::from_utf8(bytes).expect("utf-8 log");
+     let chords = text
+         .lines()
+         .filter(|l| l.contains("plan made"))
