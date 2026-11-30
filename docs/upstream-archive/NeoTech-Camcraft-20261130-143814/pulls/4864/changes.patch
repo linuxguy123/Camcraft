@@ -1,0 +1,139 @@
+From a06c8aca8e323837f9f22eb7bf3beab9cf5487d9 Mon Sep 17 00:00:00 2001
+From: Mike Kinney <mike.kinney@gmail.com>
+Date: Sun, 29 Nov 2026 22:10:51 -0800
+Subject: [PATCH] fix(mcp): shut down a served client socket when its session
+ ends
+
+The live listener only dropped its socket handles when a session
+ended. On Windows a child process (the ui_link tests start
+camcraft-cli in parallel) can inherit the accepted socket, and its
+handle keeps the connection open. The client then got the idle
+notice but no end of input, and mcp_live idle_timeout failed
+intermittently with TimedOut (os error 10060).
+
+serve_client now runs the session in serve_session and then calls
+Stream::shutdown_write, so the client reads end of input whatever
+other handle is open. Pinned by
+mcp::listen::tests::an_idle_session_ends_the_connection_while_another_handle_is_open.
+
+Fixes #4252
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/app/src/mcp/listen.rs               | 15 +++++++--
+ crates/app/src/mcp/listen_tests.rs         | 39 ++++++++++++++++++++++
+ docs/decisions/4252-idle-close-shutdown.md | 29 ++++++++++++++++
+ 3 files changed, 81 insertions(+), 2 deletions(-)
+ create mode 100644 crates/app/src/mcp/listen_tests.rs
+ create mode 100644 docs/decisions/4252-idle-close-shutdown.md
+
+diff --git a/crates/app/src/mcp/listen.rs b/crates/app/src/mcp/listen.rs
+index 3666abf658..23098dbb99 100644
+--- a/crates/app/src/mcp/listen.rs
++++ b/crates/app/src/mcp/listen.rs
+@@ -248,8 +248,17 @@ fn accept_loop(listener: &Listener, tx: &Sender<Request>, stop: &AtomicBool, wak
+ }
+ 
+ /// One client until it hangs up, the app stops, or idle/hello expires (#567, #3873).
+-fn serve_client(
+-    mut stream: Stream,
++/// The end is sent explicitly: on Windows a child process can inherit the
++/// socket, and a drop alone leaves the connection open (#4252).
++fn serve_client(mut stream: Stream, tx: &Sender<Request>, stop: &AtomicBool, wake: &Wake, idle: Duration, token: Option<&str>, hello: Duration) -> std::io::Result<End> {
++    let end = serve_session(&mut stream, tx, stop, wake, idle, token, hello);
++    // Best effort: the client may have closed the connection already.
++    let _ = stream.shutdown_write();
++    end
++}
++
++fn serve_session(
++    stream: &mut Stream,
+     tx: &Sender<Request>,
+     stop: &AtomicBool,
+     wake: &Wake,
+@@ -388,3 +397,5 @@ fn forward(bytes: &[u8], tx: &Sender<Request>, writer: &mut Stream, stop: &Atomi
+         }
+     }
+ }
++
++#[cfg(test)] #[path = "listen_tests.rs"] mod tests;
+diff --git a/crates/app/src/mcp/listen_tests.rs b/crates/app/src/mcp/listen_tests.rs
+new file mode 100644
+index 0000000000..8b1d79ec5a
+--- /dev/null
++++ b/crates/app/src/mcp/listen_tests.rs
+@@ -0,0 +1,39 @@
++//! Pins for how a served session ends (#4252), over loopback TCP.
++//! Provenance: our own std::net tests of `serve_client`. Clean-room.
++
++use super::*;
++use std::io::{BufRead, BufReader};
++use std::net::TcpStream;
++
++/// On Windows a child process can inherit the accepted socket, and
++/// a second handle keeps the connection open after the listener drops
++/// its own. The session end must send the end of input explicitly.
++#[test]
++fn an_idle_session_ends_the_connection_while_another_handle_is_open() {
++    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
++    let client = TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
++    client
++        .set_read_timeout(Some(Duration::from_secs(2)))
++        .expect("timeout");
++    let (server, _) = listener.accept().expect("accept");
++    // What an inheriting child process holds: the same connection.
++    let other_handle = server.try_clone().expect("clone");
++    let (tx, _rx) = mpsc::channel();
++    let stop = AtomicBool::new(false);
++    let wake: Wake = Box::new(|| {});
++    let idle = Duration::from_millis(100);
++    let end = serve_client(Stream::Tcp(server), &tx, &stop, &wake, idle, None, HELLO_TIMEOUT)
++        .expect("served");
++    assert!(matches!(end, End::Idle(_)));
++    let mut reader = BufReader::new(client);
++    let mut line = String::new();
++    reader.read_line(&mut line).expect("idle notice");
++    assert!(line.contains("idle"), "{line}");
++    line.clear();
++    let read = reader.read_line(&mut line);
++    assert!(
++        matches!(read, Ok(0)),
++        "the client must read the end of input, got {read:?} {line:?}"
++    );
++    drop(other_handle);
++}
+diff --git a/docs/decisions/4252-idle-close-shutdown.md b/docs/decisions/4252-idle-close-shutdown.md
+new file mode 100644
+index 0000000000..e829e76c6a
+--- /dev/null
++++ b/docs/decisions/4252-idle-close-shutdown.md
+@@ -0,0 +1,29 @@
++# #4252 - the live listener ends a session with an explicit shutdown
++
++**Chosen:** `serve_client` now runs the session in `serve_session` and then
++calls `Stream::shutdown_write` (best effort) before it drops the socket. The
++client reads end of input when the session ends, also when another handle on
++the same connection is still open.
++
++**Why:** On Windows, the `mcp_live` test binary also runs `ui_link` tests, and
++those tests start `camcraft-cli` child processes at the same time. A child
++process can inherit the accepted socket. While the child runs, its handle keeps
++the connection open after the listener drops its own handles. The client then
++sees no end of input in its 3 s read window, which matches the panic at
++`idle_timeout.rs:72` (`TimedOut`, os error 10060). It also explains why the
++failure is intermittent: it occurs only when a child starts during the window.
++A shutdown acts on the connection, not on one handle, so it does not depend on
++who else holds a handle.
++
++**Pin:** `mcp::listen::tests::an_idle_session_ends_the_connection_while_another_handle_is_open`
++holds a second handle (`try_clone`) on the server end, the same state that an
++inheriting child gives. It fails without the shutdown on any OS.
++
++**Dropped:**
++- A longer client read timeout in the test. It hides the defect: a real client
++  of the app also waits for the close, and it can wait as long as the child runs.
++- Marking the accepted socket non-inheritable with a Windows API call. It needs
++  `unsafe` platform code or a new dependency, and it fixes only this one source
++  of a second handle.
++- `Shutdown::Both`. `Shutdown::Write` is the existing `Stream` helper and is
++  sufficient to give the client end of input.
