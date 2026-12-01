@@ -1,0 +1,1777 @@
+From b59a13c0f3647a8bc5d8b8d3350029629b9bea49 Mon Sep 17 00:00:00 2001
+From: Marc Britten <11667518+marcbritten@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 12:21:20 -0500
+Subject: [PATCH 1/4] feat(2d): pocket, adaptive and offset clear closed DXF
+ sketch chains
+
+A 2D Pocket, Adaptive2D or Offset2D now takes picked closed chains or a
+layer of a placed DXF profile as its region. A new resolver,
+operation/area_sketch.rs, builds the region and puts it into the same
+slot that face picks use (job.rs picked_region). The three kinds read it
+through region_for_job, and the WCS yaw rotates it.
+
+Rules:
+- Nesting is measured by shared area, not by vertex tests. A chain
+  inside another picked chain of the same profile is an island.
+- Chains of different profiles only join by union (the #1864 lesson).
+- Partly overlapping chains are refused by name before generation (the
+  #5012 lesson). Separate, nested and touching chains are allowed.
+- Open chains are refused by name. A tilt is refused.
+- A whole profile as the source stays refused, with a pick hint added.
+  The old refusal texts stay unchanged.
+- A sketch source gives no permission to cut a kept part. The keep check
+  judges the setup's parts at generation, the stock simulation gives no
+  credit, and the post re-judges a part added later.
+
+Hooks: sketch_model.rs, job.rs, selection_memo.rs, material_region.rs.
+No change to generate.rs, the MCP tools or the project file.
+
+Tests: contour_dxf_sketch/sketch_area.rs, sketch_area_rules.rs,
+sketch_area_kept.rs and sketch_area_mcp.rs. Not compiled or run
+locally, at the maintainer's request. No golden file.
+
+Docs: docs/decisions/1867-sketch-pocket.md, the 2D operations guide and
+the setups guide.
+
+Fixes #1867
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/app/src/operation/area_sketch.rs       | 194 ++++++++++++
+ crates/app/src/operation/job.rs               |   2 +
+ crates/app/src/operation/material_region.rs   |  12 +
+ crates/app/src/operation/mod.rs               |   1 +
+ crates/app/src/operation/selection_memo.rs    |   7 +
+ crates/app/src/sketch_model.rs                |  15 +-
+ crates/app/tests/contour_dxf_sketch.rs        |   8 +
+ .../tests/contour_dxf_sketch/sketch_area.rs   | 246 +++++++++++++++
+ .../contour_dxf_sketch/sketch_area_kept.rs    | 200 +++++++++++++
+ .../contour_dxf_sketch/sketch_area_mcp.rs     | 151 ++++++++++
+ .../contour_dxf_sketch/sketch_area_rules.rs   | 280 ++++++++++++++++++
+ docs/decisions/1867-sketch-pocket.md          |  22 ++
+ .../content/guide/operations/operations-2d.md |  23 +-
+ site/content/guide/set-up/setups.md           |  18 +-
+ 14 files changed, 1163 insertions(+), 16 deletions(-)
+ create mode 100644 crates/app/src/operation/area_sketch.rs
+ create mode 100644 crates/app/tests/contour_dxf_sketch/sketch_area.rs
+ create mode 100644 crates/app/tests/contour_dxf_sketch/sketch_area_kept.rs
+ create mode 100644 crates/app/tests/contour_dxf_sketch/sketch_area_mcp.rs
+ create mode 100644 crates/app/tests/contour_dxf_sketch/sketch_area_rules.rs
+ create mode 100644 docs/decisions/1867-sketch-pocket.md
+
+diff --git a/crates/app/src/operation/area_sketch.rs b/crates/app/src/operation/area_sketch.rs
+new file mode 100644
+index 0000000000..02d14173b2
+--- /dev/null
++++ b/crates/app/src/operation/area_sketch.rs
+@@ -0,0 +1,194 @@
++//! #1867: 2D Pocket, Adaptive2D and Offset2D on closed DXF sketch chains and layers.
++//!
++//! Provenance: original region building over `geometry::sketch_chains` and `geo2d::Region`
++//! booleans. Chain nesting is measured by shared area, never by vertex tests.
++
++use std::collections::BTreeMap;
++
++use flecs_ecs::prelude::World;
++
++use crate::geo2d::{Loop, Point2, Region};
++use crate::machining2d::{GenError, Side};
++
++use super::contour_sketch_pick::collect_chains;
++use super::{OpParams, SrcRef};
++
++/// The chord tolerance for sketch arcs. It is the default of a new 2D Contour.
++const SKETCH_AREA_TOL: f64 = 0.01;
++/// Shared area at or below this is a touch, not an overlap.
++const TOUCH_AREA_MM2: f64 = 1e-4;
++/// Relative slack when a shared area equals the smaller chain's area.
++const NEST_AREA_REL: f64 = 1e-6;
++/// The refusal hint when the source names no closed chain or layer.
++const PICK_HINT: &str = "pick closed chains or a layer of the DXF profile to pocket";
++
++/// The region that the picked chains bound, with its counts.
++struct Resolved {
++    region: Region,
++    closed: usize,
++    islands: usize,
++}
++
++/// One closed chain as a region, with the number of chains of its profile that enclose it.
++struct Piece {
++    entity: String,
++    label: String,
++    region: Region,
++    area: f64,
++    bounds: (Point2, Point2),
++    depth: usize,
++}
++
++/// True for the three kinds that cut a region of closed chains.
++#[must_use]
++pub(crate) fn is_area_kind(params: &OpParams) -> bool {
++    matches!(
++        params,
++        OpParams::Pocket { .. } | OpParams::Adaptive2D { .. } | OpParams::Offset2D { .. }
++    )
++}
++
++/// True when `params` is an area kind and `src` names at least one DXF sketch profile.
++#[must_use]
++pub(crate) fn is_sketch_area(world: &World, src: &SrcRef, params: &OpParams) -> bool {
++    is_area_kind(params) && !crate::sketch_model::source_profiles(world, src).is_empty()
++}
++
++/// The region that the picked closed chains and layers bound.
++pub(crate) fn resolve_region(world: &World, src: &SrcRef, params: &OpParams) -> Result<Region, GenError> {
++    resolve(world, src, params).map(|r| r.region)
++}
++
++/// Summary note and early refusal for the selection account, as `contour_sketch::account` gives them.
++pub(crate) fn account(
++    world: &World,
++    src: &SrcRef,
++    params: &OpParams,
++) -> (Vec<String>, Option<String>, Option<bool>) {
++    match resolve(world, src, params) {
++        Ok(r) => {
++            let closed = r.closed;
++            let islands = r.islands;
++            (
++                vec![format!("DXF sketch area: {closed} closed chains, {islands} as islands")],
++                None,
++                None,
++            )
++        }
++        Err(e) => (Vec::new(), Some(e.to_string()), None),
++    }
++}
++
++fn resolve(world: &World, src: &SrcRef, params: &OpParams) -> Result<Resolved, GenError> {
++    if !matches!(src, SrcRef::Selection(_)) {
++        return Err(GenError::Invalid(PICK_HINT.to_string()));
++    }
++    let (climb, tilted) = match params {
++        OpParams::Pocket { climb, tilt, .. }
++        | OpParams::Adaptive2D { climb, tilt, .. }
++        | OpParams::Offset2D { climb, tilt, .. } => (*climb, tilt.is_some()),
++        _ => return Err(GenError::Invalid("not a 2D Pocket, Adaptive or Offset operation".into())),
++    };
++    if tilted {
++        return Err(GenError::Invalid(
++            "a pocket on DXF sketch chains takes no tilt. Clear the tilt.".into(),
++        ));
++    }
++    // A pocket has no side, so the side and the overrides are neutral here.
++    let items = match collect_chains(world, src, SKETCH_AREA_TOL, Side::Inside, climb, &[]) {
++        Ok(items) => items,
++        Err(GenError::Empty(_)) => return Err(GenError::Invalid(PICK_HINT.to_string())),
++        Err(e) => return Err(e),
++    };
++    if let Some(open) = items.iter().find(|i| !i.closed) {
++        return Err(GenError::Invalid(format!(
++            "{} is an open chain, and a pocket needs closed chains",
++            open.label
++        )));
++    }
++    if items.is_empty() {
++        return Err(GenError::Invalid(PICK_HINT.to_string()));
++    }
++
++    let mut pieces = Vec::with_capacity(items.len());
++    for item in &items {
++        let region = Region::new(vec![Loop::new(item.pts.clone())?])?;
++        let area = region.area();
++        if area <= TOUCH_AREA_MM2 {
++            return Err(GenError::Invalid(format!("{} encloses no area", item.label)));
++        }
++        let Some(bounds) = region.bounds() else {
++            return Err(GenError::Invalid(format!("{} encloses no area", item.label)));
++        };
++        pieces.push(Piece {
++            entity: item.entity.clone(),
++            label: item.label.clone(),
++            region,
++            area,
++            bounds,
++            depth: 0,
++        });
++    }
++
++    for i in 0..pieces.len() {
++        for j in (i + 1)..pieces.len() {
++            if !boxes_touch(pieces[i].bounds, pieces[j].bounds) {
++                continue;
++            }
++            let shared = pieces[i].region.intersect(&pieces[j].region)?.area();
++            if shared <= TOUCH_AREA_MM2 {
++                continue;
++            }
++            let (small, big) = if pieces[i].area <= pieces[j].area { (i, j) } else { (j, i) };
++            let small_area = pieces[small].area;
++            let big_area = pieces[big].area;
++            let slack = TOUCH_AREA_MM2 + NEST_AREA_REL * small_area;
++            let nested = (shared - small_area).abs() <= slack && big_area > small_area + slack;
++            if !nested {
++                return Err(GenError::Invalid(format!(
++                    "chains {} and {} overlap in part. Pick chains that are separate, nested or only touching.",
++                    pieces[i].label, pieces[j].label
++                )));
++            }
++            if pieces[small].entity == pieces[big].entity {
++                pieces[small].depth += 1;
++            }
++        }
++    }
++
++    let mut by_profile: BTreeMap<String, Vec<usize>> = BTreeMap::new();
++    for (k, piece) in pieces.iter().enumerate() {
++        by_profile.entry(piece.entity.clone()).or_default().push(k);
++    }
++    let mut total = Region::default();
++    for members in by_profile.values() {
++        let max_depth = members.iter().map(|&k| pieces[k].depth).max().unwrap_or(0);
++        let mut region = Region::default();
++        for d in 0..=max_depth {
++            let mut layer = Region::default();
++            for &k in members.iter().filter(|&&k| pieces[k].depth == d) {
++                layer = layer.union(&pieces[k].region)?;
++            }
++            region = if d % 2 == 0 {
++                region.union(&layer)?
++            } else {
++                region.difference(&layer)?
++            };
++        }
++        total = total.union(&region)?;
++    }
++    if total.area() <= TOUCH_AREA_MM2 {
++        return Err(GenError::Invalid("the picked chains leave no area to pocket".into()));
++    }
++    let islands = pieces.iter().filter(|p| p.depth % 2 == 1).count();
++    Ok(Resolved {
++        region: total,
++        closed: pieces.len(),
++        islands,
++    })
++}
++
++/// True when two XY boxes, each as (min, max), overlap or touch.
++fn boxes_touch(a: (Point2, Point2), b: (Point2, Point2)) -> bool {
++    a.0.x <= b.1.x && b.0.x <= a.1.x && a.0.y <= b.1.y && b.0.y <= a.1.y
++}
+diff --git a/crates/app/src/operation/job.rs b/crates/app/src/operation/job.rs
+index 8026dc6237..ff2477f7e9 100644
+--- a/crates/app/src/operation/job.rs
++++ b/crates/app/src/operation/job.rs
+@@ -285,6 +285,8 @@ pub fn collect_job(world: &World, op: &Operation, op_name: &str) -> Result<GenJo
+     }
+     let picked_region = if sketch_mark.is_some() || super::contour_sketch::is_sketch_contour(world, &op.src, &op.params) {
+         None
++    } else if super::area_sketch::is_sketch_area(world, &op.src, &op.params) {
++        Some(super::area_sketch::resolve_region(world, &op.src, &op.params))
+     } else if sketch_slot {
+         // #1868: sketch picks bound the slot (`slot_bound`); the region
+         // is the authored stadium, as for a typed slot on the stock.
+diff --git a/crates/app/src/operation/material_region.rs b/crates/app/src/operation/material_region.rs
+index 6e6e3535d0..5881653b56 100644
+--- a/crates/app/src/operation/material_region.rs
++++ b/crates/app/src/operation/material_region.rs
+@@ -109,6 +109,14 @@ fn region_turn_core(
+         let (r, turn) = controlled(plan.region().ok()?)?;
+         return Some((r, turn, None));
+     }
++    if super::area_sketch::is_sketch_area(world, &op.src, &op.params) {
++        if frame.is_some() {
++            return None;
++        }
++        let region = super::area_sketch::resolve_region(world, &op.src, &op.params).ok()?;
++        let (r, turn) = controlled(Some(region))?;
++        return Some((r, turn, None));
++    }
+     if let SrcRef::Selection(items) = &op.src
+         // #1868: sketch picks of a slot kind bound a slot, not a region.
+         && !super::slot_sketch::is_sketch_slot(world, &op.src, &op.params)
+@@ -196,6 +204,10 @@ fn region_turn_core(
+ /// a vanished source in `region_of`.
+ #[must_use]
+ pub fn chains_of(world: &World, op: &Operation) -> Vec<Vec<Point2>> {
++    // A sketch area has no open runs; its region is the closed chains.
++    if super::area_sketch::is_sketch_area(world, &op.src, &op.params) {
++        return Vec::new();
++    }
+     if super::contour_sketch::is_sketch_contour(world, &op.src, &op.params) {
+         return super::contour_sketch::resolve_plan(world, &op.src, &op.params)
+             .map(|p| p.open_chains())
+diff --git a/crates/app/src/operation/mod.rs b/crates/app/src/operation/mod.rs
+index abd494e2ec..5968b3783f 100644
+--- a/crates/app/src/operation/mod.rs
++++ b/crates/app/src/operation/mod.rs
+@@ -214,6 +214,7 @@ pub use sketch_memo::{
+     display_heights, sketch_chain_info_builds, sketch_chain_infos, sketch_z_builds, sketch_z_fresh_reads,
+ };
+ mod contour_sketch;
++pub(crate) mod area_sketch;
+ mod finish_clip;
+ mod finish_picks;
+ mod finish_entry;
+diff --git a/crates/app/src/operation/selection_memo.rs b/crates/app/src/operation/selection_memo.rs
+index 2371215505..5df71b2b8d 100644
+--- a/crates/app/src/operation/selection_memo.rs
++++ b/crates/app/src/operation/selection_memo.rs
+@@ -152,6 +152,13 @@ impl Answer {
+             let (notes, refusal, inside) = super::contour_sketch::account(world, src, params);
+             return Self { notes, refusal, inside };
+         }
++        if super::area_sketch::is_sketch_area(world, src, params) {
++            if let Some(why) = crate::sketch_model::source_problem(world, setup, src, params) {
++                return Self { notes: Vec::new(), refusal: Some(why), inside: None };
++            }
++            let (notes, refusal, inside) = super::area_sketch::account(world, src, params);
++            return Self { notes, refusal, inside };
++        }
+         let items = match src {
+             SrcRef::Stock | SrcRef::Entity(_) => {
+                 return Self { notes: Vec::new(), refusal: None, inside: Some(false) };
+diff --git a/crates/app/src/sketch_model.rs b/crates/app/src/sketch_model.rs
+index dd27568b9f..e432496c29 100644
+--- a/crates/app/src/sketch_model.rs
++++ b/crates/app/src/sketch_model.rs
+@@ -123,7 +123,10 @@ pub fn source_problem(world: &World, declared: Option<&str>, src: &SrcRef, param
+                 params,
+                 OpParams::Contour { .. } | OpParams::Slot { .. } | OpParams::TrochoidalSlot { .. }
+                     | OpParams::Engrave { .. } | OpParams::Trace { .. }
+-            ) {
++            ) && !(crate::operation::area_sketch::is_area_kind(params)
++                && items.iter().all(|g| matches!(g.feature,
++                    crate::operation::FeatureSel::SketchChain(_) | crate::operation::FeatureSel::SketchLayer(_))))
++            {
+                 return Some(format!(
+                     "'{}' is a DXF profile - an operation takes the whole profile as its source; picked chains of a profile are not supported yet",
+                     profiles[0]
+@@ -195,6 +198,10 @@ pub fn generation_problem(world: &World, op: &Operation) -> Option<String> {
+     if matches!(op.params, OpParams::Contour { .. } | OpParams::Engrave { .. } | OpParams::Trace { .. }) || crate::operation::wire_sketch::selected(&op.src, &op.params) {
+         return None;
+     }
++    // #1867: a sketch area reads its picked chains through area_sketch.
++    if crate::operation::area_sketch::is_area_kind(&op.params) && matches!(op.src, SrcRef::Selection(_)) {
++        return None;
++    }
+     // #1868: a slot kind reads one picked chain of a profile; the whole
+     // profile names no slot.
+     if matches!(op.params, OpParams::Slot { .. } | OpParams::TrochoidalSlot { .. }) {
+@@ -208,6 +215,8 @@ pub fn generation_problem(world: &World, op: &Operation) -> Option<String> {
+             )
+         });
+     }
+-    checked_against(world, op)
+-        .map(|what| format!("this operation is {what}; a toolpath from the chains of a DXF profile is not generated yet"))
++    checked_against(world, op).map(|what| {
++        let hint = if crate::operation::area_sketch::is_area_kind(&op.params) { ". Pick closed chains or a layer to pocket" } else { "" };
++        format!("this operation is {what}; a toolpath from the chains of a DXF profile is not generated yet{hint}")
++    })
+ }
+diff --git a/crates/app/tests/contour_dxf_sketch.rs b/crates/app/tests/contour_dxf_sketch.rs
+index 3b9cecaad3..41c912303e 100644
+--- a/crates/app/tests/contour_dxf_sketch.rs
++++ b/crates/app/tests/contour_dxf_sketch.rs
+@@ -11,6 +11,14 @@ use std::path::{Path, PathBuf};
+ 
+ #[path = "contour_dxf_sketch/start_point.rs"]
+ mod start_point;
++#[path = "contour_dxf_sketch/sketch_area.rs"]
++mod sketch_area;
++#[path = "contour_dxf_sketch/sketch_area_rules.rs"]
++mod sketch_area_rules;
++#[path = "contour_dxf_sketch/sketch_area_kept.rs"]
++mod sketch_area_kept;
++#[path = "contour_dxf_sketch/sketch_area_mcp.rs"]
++mod sketch_area_mcp;
+ 
+ use flecs_ecs::prelude::World;
+ use serde_json::{Value, json};
+diff --git a/crates/app/tests/contour_dxf_sketch/sketch_area.rs b/crates/app/tests/contour_dxf_sketch/sketch_area.rs
+new file mode 100644
+index 0000000000..209f1aaa73
+--- /dev/null
++++ b/crates/app/tests/contour_dxf_sketch/sketch_area.rs
+@@ -0,0 +1,246 @@
++//! 2D Pocket, Adaptive2D and Offset2D cut picked closed DXF chains and layers (#1867).
++//! Gate map: covers app::operation (area_sketch, job, selection_memo, generate), app::commands (ImportDxf, MoveSketch).
++//! Provenance: synthetic ASCII DXF fixtures and planar geometry.
++
++use super::*;
++
++use camcraft_app::commands::MoveSketch;
++
++/// A rectangle as (min x, min y, max x, max y), in mm.
++type Rect = (f64, f64, f64, f64);
++
++/// The 60 x 40 mm outer rectangle, set 20 mm off the stock edge.
++const OUTER: Rect = (20.0, 20.0, 80.0, 60.0);
++/// The 10 mm diameter island at the centre of the outer rectangle: x, y, radius.
++const ISLAND: (f64, f64, f64) = (50.0, 40.0, 5.0);
++/// The tool radius of the 4 mm endmill.
++const R: f64 = 2.0;
++/// Slack for a point against a straight edge.
++const TOL: f64 = 1e-3;
++/// Slack for a point against a sampled arc. It is two chord tolerances of 0.01 mm.
++const ARC_TOL: f64 = 0.02;
++/// The pocket floor: 3 mm below the top of the 10 mm stock.
++const FLOOR: f64 = 7.0;
++/// Points sampled along each straight floor move.
++const SAMPLES: usize = 8;
++
++fn rect_entity(layer: &str, (x0, y0, x1, y1): Rect) -> String {
++    format!(
++        "0\nLWPOLYLINE\n8\n{layer}\n90\n4\n70\n1\n10\n{x0}\n20\n{y0}\n10\n{x1}\n20\n{y0}\n10\n{x1}\n20\n{y1}\n10\n{x0}\n20\n{y1}\n"
++    )
++}
++
++fn circle_entity(layer: &str, cx: f64, cy: f64, radius: f64) -> String {
++    format!("0\nCIRCLE\n8\n{layer}\n10\n{cx}\n20\n{cy}\n40\n{radius}\n")
++}
++
++/// A whole ASCII DXF text around the entities, in the format of `plate_dxf`.
++fn drawing(entities: &[String]) -> String {
++    let mut text = String::from("0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n");
++    for entity in entities {
++        text.push_str(entity);
++    }
++    text.push_str("0\nENDSEC\n0\nEOF\n");
++    text
++}
++
++/// A 300 x 240 x 10 mm sheet with the suite's tool, and one profile per entry.
++fn world_with(profiles: &[(&str, Vec<String>)]) -> (World, History) {
++    let world = new_world();
++    let mut history = History::default();
++    let shape = StockShape::Box { dx: 300.0, dy: 240.0, dz: 10.0 };
++    run(&world, &mut history, SetStock::new(&world, shape, Location::default()), "sheet stock");
++    let tool = catalog().into_iter().find(|(n, _)| *n == TOOL).map(|(_, t)| t).expect("catalog tool");
++    run(&world, &mut history, AddTool::new(&world, TOOL, tool), "tool");
++    for (name, entities) in profiles {
++        let text = drawing(entities);
++        let options = DxfOptions { name: Some((*name).into()), ..Default::default() };
++        run(&world, &mut history, ImportDxf::from_bytes(&world, None, &format!("{name}.dxf"), text.as_bytes(), &options), "import dxf");
++    }
++    (world, history)
++}
++
++/// The plate of the outer rectangle with a 10 mm island at its centre.
++fn two_chain_world() -> (World, History) {
++    world_with(&[("plate", vec![rect_entity("outer", OUTER), circle_entity("island", ISLAND.0, ISLAND.1, ISLAND.2)])])
++}
++
++/// A pocket kind from its seed. The heights are read from the stock, as a DXF setup requires.
++fn pocket_params(kind: OpType) -> OpParams {
++    let mut params = operation::seed_params(kind.ordinal());
++    match &mut params {
++        OpParams::Pocket { clearance_z, retract_z, top_z, bottom_z, .. }
++        | OpParams::Adaptive2D { clearance_z, retract_z, top_z, bottom_z, .. }
++        | OpParams::Offset2D { clearance_z, retract_z, top_z, bottom_z, .. } => {
++            *clearance_z = Height::of(HeightReference::TopOfStock, 10.0);
++            *retract_z = Some(Height::of(HeightReference::TopOfStock, 5.0));
++            *top_z = Height::of(HeightReference::TopOfStock, 0.0);
++            *bottom_z = Height::of(HeightReference::TopOfStock, -3.0);
++        }
++        _ => {}
++    }
++    params
++}
++
++fn pick(profile: &str, feature: FeatureSel) -> GeoSel {
++    GeoSel { entity: profile.into(), feature }
++}
++
++/// The ids of the chains of `profile` on `layer`, in file order.
++fn chain_ids(world: &World, profile: &str, layer: &str) -> Vec<ChainId> {
++    let (_, sk) = sketch::find(world, profile).expect("profile sketch");
++    sk.data.chains().by_layer(layer).into_iter().map(|c| c.id()).collect()
++}
++
++fn create(world: &World, history: &mut History, name: &str, picks: Vec<GeoSel>, params: OpParams) {
++    run(world, history, CreateOperation::new(world, name, TOOL, SrcRef::Selection(picks), params), "create");
++}
++
++fn generate(world: &World, history: &mut History, name: &str) {
++    run(world, history, GenerateOperation::new(world, name), "generate");
++    let entity = model::find_by_name(world, name).expect("operation");
++    assert_eq!(operation::status_of(world, &entity), OpStatus::Ok, "{name} should generate");
++}
++
++/// The cut points of an operation: every move that is not a rapid, as (x, y, z).
++fn cut_xyz(world: &World, name: &str) -> Vec<(f64, f64, f64)> {
++    let entity = model::find_by_name(world, name).expect("operation");
++    let cache = model::toolpath_of(world, &entity).expect("cached toolpath");
++    let cut: Vec<(f64, f64, f64)> = cache
++        .path
++        .moves
++        .iter()
++        .filter(|m| m.kind != MoveKind::Rapid)
++        .map(|m| (m.to.x, m.to.y, m.to.z))
++        .collect();
++    assert!(!cut.is_empty(), "{name}: the path is empty");
++    cut
++}
++
++/// The points to test on the floor: each floor feed end, and samples along each straight floor feed.
++fn floor_points(world: &World, name: &str) -> Vec<(f64, f64)> {
++    let entity = model::find_by_name(world, name).expect("operation");
++    let cache = model::toolpath_of(world, &entity).expect("cached toolpath");
++    let mut points = Vec::new();
++    for m in cache.path.moves.iter().filter(|m| m.kind == MoveKind::Feed && (m.to.z - FLOOR).abs() < 1e-6) {
++        points.push((m.to.x, m.to.y));
++        if m.arc.is_none() {
++            for i in 1..SAMPLES {
++                let t = i as f64 / SAMPLES as f64;
++                points.push((m.from.x + (m.to.x - m.from.x) * t, m.from.y + (m.to.y - m.from.y) * t));
++            }
++        }
++    }
++    assert!(!points.is_empty(), "{name}: no feed at the floor");
++    points
++}
++
++/// The bounds of the cut points as [min x, min y, max x, max y].
++fn bounds_of(cut: &[(f64, f64, f64)]) -> [f64; 4] {
++    let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
++    for &(x, y, _) in cut {
++        b[0] = b[0].min(x);
++        b[1] = b[1].min(y);
++        b[2] = b[2].max(x);
++        b[3] = b[3].max(y);
++    }
++    b
++}
++
++/// Every floor point lies inside `area` and at least the tool radius from its edges.
++fn assert_inside_rect(points: &[(f64, f64)], area: Rect) {
++    for &(x, y) in points {
++        let inside = x >= area.0 + R - TOL && x <= area.2 - R + TOL && y >= area.1 + R - TOL && y <= area.3 - R + TOL;
++        assert!(inside, "cut at ({x}, {y}) leaves the area {area:?}");
++    }
++}
++
++/// Every floor point stays out of the island grown by the tool radius.
++fn assert_clear_of_circle(points: &[(f64, f64)], (cx, cy, radius): (f64, f64, f64)) {
++    for &(x, y) in points {
++        let distance = (x - cx).hypot(y - cy);
++        assert!(distance >= radius + R - ARC_TOL, "cut at ({x}, {y}) enters the island");
++    }
++}
++
++/// The lowest cut is the floor, 3 mm below the top of the stock.
++fn assert_floor(cut: &[(f64, f64, f64)]) {
++    let lowest = cut.iter().map(|p| p.2).fold(f64::INFINITY, f64::min);
++    assert!((lowest - FLOOR).abs() < 1e-6, "lowest cut z {lowest}, expected {FLOOR}");
++}
++
++#[test]
++fn a_picked_rectangle_with_a_round_island_pockets_around_the_island() {
++    let (world, mut history) = two_chain_world();
++    let outer = chain_ids(&world, "plate", "outer")[0];
++    let island = chain_ids(&world, "plate", "island")[0];
++    let picks = vec![pick("plate", FeatureSel::SketchChain(outer)), pick("plate", FeatureSel::SketchChain(island))];
++    let (notes, refusal) = operation::selection_account(&world, None, &picks, &pocket_params(OpType::Pocket));
++    assert!(refusal.is_none(), "{refusal:?}");
++    assert!(notes.iter().any(|n| n == "DXF sketch area: 2 closed chains, 1 as islands"), "{notes:?}");
++
++    create(&world, &mut history, "Pocket", picks, pocket_params(OpType::Pocket));
++    generate(&world, &mut history, "Pocket");
++    assert_inside_rect(&floor_points(&world, "Pocket"), OUTER);
++    assert_clear_of_circle(&floor_points(&world, "Pocket"), ISLAND);
++    assert_floor(&cut_xyz(&world, "Pocket"));
++}
++
++#[test]
++fn a_layer_pick_clears_the_same_area_as_its_chains() {
++    let (world, mut history) = world_with(&[("plate", vec![rect_entity("cut", OUTER), circle_entity("cut", ISLAND.0, ISLAND.1, ISLAND.2)])]);
++    let ids = chain_ids(&world, "plate", "cut");
++    assert_eq!(ids.len(), 2, "both chains sit on one layer");
++    let by_chain = vec![pick("plate", FeatureSel::SketchChain(ids[0])), pick("plate", FeatureSel::SketchChain(ids[1]))];
++    let by_layer = vec![pick("plate", FeatureSel::SketchLayer("cut".into()))];
++    create(&world, &mut history, "ByChain", by_chain, pocket_params(OpType::Pocket));
++    create(&world, &mut history, "ByLayer", by_layer, pocket_params(OpType::Pocket));
++    generate(&world, &mut history, "ByChain");
++    generate(&world, &mut history, "ByLayer");
++
++    let chain_bounds = bounds_of(&cut_xyz(&world, "ByChain"));
++    let layer_bounds = bounds_of(&cut_xyz(&world, "ByLayer"));
++    for (a, b) in chain_bounds.iter().zip(&layer_bounds) {
++        assert!((a - b).abs() < 1e-6, "chain bounds {chain_bounds:?} differ from layer bounds {layer_bounds:?}");
++    }
++}
++
++#[test]
++fn adaptive_and_offset_clear_the_same_picks() {
++    let (world, mut history) = two_chain_world();
++    let outer = chain_ids(&world, "plate", "outer")[0];
++    let island = chain_ids(&world, "plate", "island")[0];
++    let picks = vec![pick("plate", FeatureSel::SketchChain(outer)), pick("plate", FeatureSel::SketchChain(island))];
++    for (name, kind) in [("Pocket", OpType::Pocket), ("Adaptive", OpType::Adaptive2D), ("Offset", OpType::Offset2D)] {
++        create(&world, &mut history, name, picks.clone(), pocket_params(kind));
++        generate(&world, &mut history, name);
++        assert_inside_rect(&floor_points(&world, name), OUTER);
++        assert_clear_of_circle(&floor_points(&world, name), ISLAND);
++        assert_floor(&cut_xyz(&world, name));
++    }
++}
++
++#[test]
++fn a_moved_and_turned_profile_moves_its_pocket() {
++    let (world, mut history) = two_chain_world();
++    let outer = chain_ids(&world, "plate", "outer")[0];
++    let island = chain_ids(&world, "plate", "island")[0];
++    let picks = vec![pick("plate", FeatureSel::SketchChain(outer)), pick("plate", FeatureSel::SketchChain(island))];
++    create(&world, &mut history, "Pocket", picks, pocket_params(OpType::Pocket));
++    generate(&world, &mut history, "Pocket");
++    let before = bounds_of(&cut_xyz(&world, "Pocket"));
++
++    // Move the profile to a new place and turn it 90 degrees, then generate again.
++    run(&world, &mut history, MoveSketch::new(&world, "plate", 100.0, 60.0, 90.0), "move and turn the profile");
++    generate(&world, &mut history, "Pocket");
++    let after = bounds_of(&cut_xyz(&world, "Pocket"));
++
++    let (w1, h1) = (before[2] - before[0], before[3] - before[1]);
++    let (w2, h2) = (after[2] - after[0], after[3] - after[1]);
++    assert!((w2 - h1).abs() < 0.05 && (h2 - w1).abs() < 0.05, "a 90 degree turn swaps the width and height: {before:?} -> {after:?}");
++    assert!(
++        (after[0] - before[0]).abs() > 1.0 || (after[1] - before[1]).abs() > 1.0,
++        "the pocket follows the new place: {before:?} -> {after:?}"
++    );
++    assert_floor(&cut_xyz(&world, "Pocket"));
++}
+diff --git a/crates/app/tests/contour_dxf_sketch/sketch_area_kept.rs b/crates/app/tests/contour_dxf_sketch/sketch_area_kept.rs
+new file mode 100644
+index 0000000000..421ef2d4fb
+--- /dev/null
++++ b/crates/app/tests/contour_dxf_sketch/sketch_area_kept.rs
+@@ -0,0 +1,200 @@
++//! #1867: a drawn DXF chain gives no permission to cut a kept part. A
++//! sketch-only pocket keeps every part in its setup, at generation and at
++//! the post. A part added after generation blocks the post by name.
++//! Provenance: synthetic ASCII DXF fixtures and planar geometry.
++//!
++//! Gate map: covers app::operation (area_sketch, generate, kept_rejudge,
++//! keep_law), app::posting_sim, app::posting, app::stock_sim.
++
++use flecs_ecs::prelude::World;
++
++use camcraft_app::cl::MoveKind;
++use camcraft_app::commands::{
++    AddTool, CreateOperation, DxfOptions, GenerateOperation, History, ImportDxf, ImportModel, SetStock,
++};
++use camcraft_app::geometry::sketch_chains::ChainId;
++use camcraft_app::geometry::{Point3, cube};
++use camcraft_app::model;
++use camcraft_app::operation::{self, FeatureSel, GeoSel, Height, HeightReference, OpParams, OpStatus, OpType, SrcRef};
++use camcraft_app::posting;
++use camcraft_app::schema::Location;
++use camcraft_app::sketch;
++use camcraft_app::stock::StockShape;
++use camcraft_app::stock_sim::simulate_document;
++use camcraft_app::tools::catalog;
++use camcraft_app::world::new_world;
++
++use super::{run, tmp_dir, write_dxf};
++
++/// A 4 mm endmill, tool radius 2 mm.
++const TOOL: &str = "EM-0400-2FL";
++/// The sheet top, mm. The pocket floor is 3 mm below it.
++const TOP: f64 = 10.0;
++/// The tool radius, mm.
++const RADIUS: f64 = 2.0;
++
++/// A sheet of 300 x 240 x 10 mm, the tool, and the DXF profile "kept"
++/// (file `kept.dxf`) drawn as `dxf`.
++fn sheet_with(tag: &str, dxf: &str) -> (World, History) {
++    let dir = tmp_dir(tag);
++    let world = new_world();
++    let mut h = History::default();
++    let shape = StockShape::Box { dx: 300.0, dy: 240.0, dz: TOP };
++    run(&world, &mut h, SetStock::new(&world, shape, Location::default()), "sheet stock");
++    let tool = catalog().into_iter().find(|(n, _)| *n == TOOL).map(|(_, t)| t).expect("catalog tool");
++    run(&world, &mut h, AddTool::new(&world, TOOL, tool), "tool");
++    let path = write_dxf(&dir, "kept.dxf", dxf);
++    run(&world, &mut h, ImportDxf::new(&world, None, &path, &DxfOptions::default()), "import dxf");
++    (world, h)
++}
++
++/// One closed rectangle on layer "cut", with the group codes that
++/// `plate_dxf` uses.
++fn rect_dxf(x0: f64, y0: f64, x1: f64, y1: f64) -> String {
++    format!(
++        "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n\
++         0\nLWPOLYLINE\n8\ncut\n90\n4\n70\n1\n\
++         10\n{x0}\n20\n{y0}\n10\n{x1}\n20\n{y0}\n10\n{x1}\n20\n{y1}\n10\n{x0}\n20\n{y1}\n\
++         0\nENDSEC\n0\nEOF\n"
++    )
++}
++
++/// The one closed chain of the profile "kept" on layer "cut".
++fn rect_chain(world: &World) -> ChainId {
++    let (_, sk) = sketch::find(world, "kept").expect("kept sketch");
++    let cut = sk.data.chains().by_layer("cut");
++    assert_eq!(cut.len(), 1, "one closed rectangle on layer cut");
++    cut[0].id()
++}
++
++/// The source that picks the chain `chain` of the profile "kept".
++fn picked(chain: ChainId) -> SrcRef {
++    SrcRef::Selection(vec![GeoSel { entity: "kept".into(), feature: FeatureSel::SketchChain(chain) }])
++}
++
++/// A 2D Pocket from its seed. Heights come from the sheet top: clearance
++/// 10 mm, floor 3 mm down. The seeded retract is cleared, since it reads
++/// model heights that a DXF setup refuses.
++fn pocket() -> OpParams {
++    let mut params = operation::seed_params(OpType::Pocket.ordinal());
++    if let OpParams::Pocket { clearance_z, retract_z, top_z, bottom_z, .. } = &mut params {
++        *clearance_z = Height::of(HeightReference::TopOfStock, 10.0);
++        *retract_z = None;
++        *top_z = Height::of(HeightReference::TopOfStock, 0.0);
++        *bottom_z = Height::of(HeightReference::TopOfStock, -3.0);
++    }
++    params
++}
++
++/// Create the pocket "P" over `src`.
++fn create_pocket(world: &World, h: &mut History, src: SrcRef) {
++    run(world, h, CreateOperation::new(world, "P", TOOL, src, pocket()), "create pocket");
++}
++
++/// The XYZ of each feed move of the cached path of "P".
++fn feed_points(world: &World) -> Vec<(f64, f64, f64)> {
++    let e = model::find_by_name(world, "P").expect("op");
++    let tp = model::toolpath_of(world, &e).expect("cached path");
++    tp.path
++        .moves
++        .iter()
++        .filter(|m| m.kind == MoveKind::Feed)
++        .map(|m| (m.to.x, m.to.y, m.to.z))
++        .collect()
++}
++
++/// The pocket is Ok, clean, cuts inside the 60 x 40 rectangle shrunk by
++/// the tool radius, and reaches the floor (sheet top minus 3 mm).
++fn assert_clean_cut(world: &World) {
++    let e = model::find_by_name(world, "P").expect("op");
++    assert_eq!(operation::status_of(world, &e), OpStatus::Ok, "the pocket is Ok");
++    let tp = model::toolpath_of(world, &e).expect("cached path");
++    let blocking: Vec<_> = tp.warnings.iter().filter(|w| w.blocks_post()).collect();
++    assert!(blocking.is_empty(), "a clean generation: {blocking:?}");
++    let pts = feed_points(world);
++    assert!(!pts.is_empty(), "the pocket cuts");
++    let slack = 1e-3;
++    for (x, y, _) in &pts {
++        assert!(
++            *x >= RADIUS - slack && *x <= 60.0 - RADIUS + slack && *y >= RADIUS - slack && *y <= 40.0 - RADIUS + slack,
++            "a cut point outside the shrunk rectangle: ({x}, {y})"
++        );
++    }
++    let floor = pts.iter().map(|p| p.2).fold(f64::INFINITY, f64::min);
++    assert!((floor - (TOP - 3.0)).abs() < 1e-6, "the lowest cut is the floor: {floor}");
++}
++
++fn nc(tag: &str) -> std::path::PathBuf {
++    std::env::temp_dir().join(format!("camcraft-1867-kept-{tag}-{}.nc", std::process::id()))
++}
++
++/// The post writes a program for the setup.
++fn assert_posts(world: &World, tag: &str) {
++    let out = nc(tag);
++    let _ = std::fs::remove_file(&out);
++    posting::post_setup(world, &out).unwrap_or_else(|e| panic!("{tag}: posts: {e}"));
++    assert!(out.exists(), "{tag}: the program was written");
++    let _ = std::fs::remove_file(&out);
++}
++
++/// The post is refused, naming `op` and `part`, and nothing is written.
++fn assert_refused_by_name(world: &World, tag: &str, op: &str, part: &str) {
++    let out = nc(tag);
++    let _ = std::fs::remove_file(&out);
++    let err = posting::post_setup(world, &out).expect_err("a cut into a kept part never posts");
++    assert!(err.contains("post blocked"), "{tag}: {err}");
++    assert!(err.contains(&format!("{op} now cuts part '{part}'")), "{tag}: refused by name: {err}");
++    assert!(err.contains("regenerate"), "{tag}: {err}");
++    assert!(!out.exists(), "{tag}: blocked output is never written");
++}
++
++#[test]
++fn a_kept_part_under_a_sketch_pocket_blocks_the_post() {
++    let (world, mut h) = sheet_with("kept-under", &rect_dxf(0.0, 0.0, 60.0, 40.0));
++    // A solid part under the picked rectangle, present before generation.
++    h.execute(&world, ImportModel::from_mesh("part", cube(Point3::new(10.0, 10.0, 0.0), Point3::new(50.0, 30.0, TOP))));
++    create_pocket(&world, &mut h, picked(rect_chain(&world)));
++    run(&world, &mut h, GenerateOperation::new(&world, "P"), "generate pocket");
++    // Generation finds the cut into the part. It is a blocking warning on the op.
++    let e = model::find_by_name(&world, "P").expect("op");
++    let tp = model::toolpath_of(&world, &e).expect("cached path");
++    assert!(tp.warnings.iter().any(|w| w.blocks_post()), "generation finds the cut into the kept part");
++    // The post refuses, and names the op by its own warning.
++    let out = nc("kept-under");
++    let _ = std::fs::remove_file(&out);
++    let err = posting::post_setup(&world, &out).expect_err("a cut into a kept part never posts");
++    assert!(err.contains("post blocked"), "{err}");
++    assert!(err.contains("P: move") && err.contains("cuts past the finish surface"), "refused by name: {err}");
++    assert!(!out.exists(), "blocked output is never written");
++}
++
++#[test]
++fn a_part_added_after_generation_is_a_gouge_and_blocks_the_post() {
++    let (world, mut h) = sheet_with("kept-added", &rect_dxf(0.0, 0.0, 60.0, 40.0));
++    create_pocket(&world, &mut h, picked(rect_chain(&world)));
++    run(&world, &mut h, GenerateOperation::new(&world, "P"), "generate pocket");
++    assert_clean_cut(&world);
++    assert_posts(&world, "added-before");
++    // The part lands under the pocket after generation. The pocket is not regenerated.
++    h.execute(&world, ImportModel::from_mesh("part", cube(Point3::new(10.0, 10.0, 0.0), Point3::new(50.0, 30.0, TOP))));
++    let e = model::find_by_name(&world, "P").expect("op");
++    assert_eq!(operation::status_of(&world, &e), OpStatus::Ok, "the added part does not stale the pocket");
++    // The program sim finds the cut in the added part.
++    let sim = simulate_document(&world).expect("the program sim judges the sheet");
++    assert!(sim.dev.gouge_cells > 0, "the sim finds the pocket in the added part");
++    assert_refused_by_name(&world, "added", "P", "part");
++}
++
++#[test]
++fn a_part_added_clear_of_the_sketch_pocket_still_posts() {
++    let (world, mut h) = sheet_with("kept-clear", &rect_dxf(0.0, 0.0, 60.0, 40.0));
++    create_pocket(&world, &mut h, picked(rect_chain(&world)));
++    run(&world, &mut h, GenerateOperation::new(&world, "P"), "generate pocket");
++    assert_clean_cut(&world);
++    assert_posts(&world, "clear-before");
++    // A part 40 mm clear of the rectangle, added after generation.
++    h.execute(&world, ImportModel::from_mesh("part", cube(Point3::new(100.0, 100.0, 0.0), Point3::new(120.0, 120.0, TOP))));
++    let e = model::find_by_name(&world, "P").expect("op");
++    assert_eq!(operation::status_of(&world, &e), OpStatus::Ok, "the added part does not stale the pocket");
++    assert_posts(&world, "clear-added");
++}
+diff --git a/crates/app/tests/contour_dxf_sketch/sketch_area_mcp.rs b/crates/app/tests/contour_dxf_sketch/sketch_area_mcp.rs
+new file mode 100644
+index 0000000000..6190d5da95
+--- /dev/null
++++ b/crates/app/tests/contour_dxf_sketch/sketch_area_mcp.rs
+@@ -0,0 +1,151 @@
++//! A 2D Pocket on picked DXF sketch chains, driven over the MCP tools (#1867).
++//! Gate map: covers app::mcp (tools, edit, pick, features, sketch_tools,
++//! post_tools, job), app::operation (area_sketch, job, generate).
++//! Provenance: synthetic ASCII DXF fixtures and planar geometry.
++
++use std::path::Path;
++
++use camcraft_app::mcp::Server;
++use serde_json::{json, Map, Value};
++
++use super::{tmp_dir, write_dxf};
++
++const TOOL: &str = "EM-0400-2FL";
++
++/// The small MCP client of `tests/mcp_dxf.rs`.
++struct Client {
++    server: Server,
++    next: i64,
++}
++
++impl Client {
++    fn call(&mut self, name: &str, args: Value) -> (bool, Value) {
++        let id = self.next;
++        self.next += 1;
++        let msg = json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": name, "arguments": args } });
++        let reply = self.server.handle(&msg).expect("a request gets a response");
++        let result = &reply["result"];
++        let is_err = result["isError"] == json!(true);
++        let body = if is_err { result["content"][0]["text"].clone() } else { result["structuredContent"].clone() };
++        (is_err, body)
++    }
++
++    fn ok(&mut self, name: &str, args: Value) -> Value {
++        let (err, body) = self.call(name, args);
++        assert!(!err, "{name} refused: {body}");
++        body
++    }
++
++    fn refused(&mut self, name: &str, args: Value) -> String {
++        let (err, body) = self.call(name, args);
++        assert!(err, "{name} should have refused, got {body}");
++        body.as_str().unwrap_or_default().to_owned()
++    }
++}
++
++/// A 300 x 240 x 10 mm sheet stock and one 4 mm endmill, and no drawing yet.
++fn sheet_client() -> Client {
++    let mut c = Client { server: Server::new(), next: 1 };
++    c.ok("set_stock", json!({ "box": { "dx": 300.0, "dy": 240.0, "dz": 10.0 } }));
++    c.ok("add_tool", json!({ "catalog": TOOL }));
++    c
++}
++
++/// A closed LWPOLYLINE rectangle on a layer, in mm.
++fn rect(layer: &str, x0: f64, x1: f64, y0: f64, y1: f64) -> String {
++    format!(
++        "0\nLWPOLYLINE\n8\n{layer}\n90\n4\n70\n1\n10\n{x0}\n20\n{y0}\n10\n{x1}\n20\n{y0}\n10\n{x1}\n20\n{y1}\n10\n{x0}\n20\n{y1}\n"
++    )
++}
++
++/// An open LWPOLYLINE of three points on a layer, in mm.
++fn open_line(layer: &str) -> String {
++    format!("0\nLWPOLYLINE\n8\n{layer}\n90\n3\n70\n0\n10\n0\n20\n0\n10\n30\n20\n0\n10\n30\n20\n20\n")
++}
++
++/// A CIRCLE on a layer, in mm.
++fn circle(layer: &str, cx: f64, cy: f64, r: f64) -> String {
++    format!("0\nCIRCLE\n8\n{layer}\n10\n{cx}\n20\n{cy}\n40\n{r}\n")
++}
++
++/// A complete ASCII DXF in mm ($INSUNITS 4) with the given entities.
++fn drawing(entities: &[String]) -> String {
++    let body: String = entities.concat();
++    format!("0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n{body}0\nENDSEC\n0\nEOF\n")
++}
++
++/// A height at the top face of the stock, offset in mm.
++fn stock_height(offset: f64) -> Value {
++    json!({ "reference": "top_of_stock", "offset": offset })
++}
++
++/// The id of the first listed chain on a layer.
++fn chain_on(list: &Value, layer: &str) -> String {
++    let chains = list["chains"].as_array().expect("listed chains");
++    let row = chains.iter().find(|r| r["layer"] == json!(layer)).expect("a chain on that layer");
++    row["id"].as_str().expect("a chain id").to_owned()
++}
++
++/// Pocket heights: the top of the stock, and 3 mm below it. A DXF setup has no model heights.
++fn pocket_params() -> Map<String, Value> {
++    let mut p = Map::new();
++    p.insert("clearance_z".into(), stock_height(10.0));
++    p.insert("top_z".into(), stock_height(0.0));
++    p.insert("bottom_z".into(), stock_height(-3.0));
++    p
++}
++
++#[test]
++fn over_mcp_a_picked_pocket_generates_verifies_and_posts() {
++    let dir = tmp_dir("sketch-area-mcp");
++    let mut c = sheet_client();
++    let text = drawing(&[rect("cut", 0.0, 60.0, 0.0, 40.0), circle("holes", 30.0, 20.0, 5.0)]);
++    let file = write_dxf(&dir, "pocket.dxf", &text);
++    c.ok("import_dxf", json!({ "path": file.display().to_string(), "name": "pocket" }));
++
++    // The chain ids of the rectangle and the island, as list_features prints them.
++    let list = c.ok("list_features", json!({ "model": "pocket", "kinds": ["chains"] }));
++    let outer = chain_on(&list, "cut");
++    let island = chain_on(&list, "holes");
++
++    c.ok("add_operation", json!({ "kind": "2D Pocket", "tool": TOOL, "source": "pocket", "name": "Pocket", "params": pocket_params() }));
++    c.ok(
++        "set_operation_geometry",
++        json!({ "operation": "Pocket", "picks": [
++            { "model": "pocket", "id": outer },
++            { "model": "pocket", "id": island }
++        ] }),
++    );
++
++    let generated = c.ok("generate", json!({ "name": "Pocket" }));
++    assert!(!generated["generated"].is_null(), "generate reports the operation: {generated}");
++    let report = c.ok("verify", json!({}));
++    assert_eq!(report["ok"], json!(true), "a generated pocket passes verify: {report}");
++
++    let cps = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/posts/fanuc.cps").display().to_string();
++    let nc = dir.join("pocket.nc");
++    c.ok("post", json!({ "output": nc.display().to_string(), "post": cps }));
++    assert!(nc.exists(), "the post wrote the NC file");
++}
++
++#[test]
++fn over_mcp_an_open_chain_pick_is_refused_by_name() {
++    let dir = tmp_dir("sketch-area-mcp-open");
++    let mut c = sheet_client();
++    let text = drawing(&[rect("cut", 0.0, 60.0, 0.0, 40.0), open_line("open")]);
++    let file = write_dxf(&dir, "open.dxf", &text);
++    c.ok("import_dxf", json!({ "path": file.display().to_string(), "name": "open" }));
++
++    let list = c.ok("list_features", json!({ "model": "open", "kinds": ["chains"] }));
++    let open = chain_on(&list, "open");
++    c.ok("add_operation", json!({ "kind": "2D Pocket", "tool": TOOL, "source": "open", "name": "Pocket", "params": pocket_params() }));
++    c.ok(
++        "set_operation_geometry",
++        json!({ "operation": "Pocket", "picks": [{ "model": "open", "id": open }] }),
++    );
++
++    let why = c.refused("generate", json!({ "name": "Pocket" }));
++    assert!(why.contains("is an open chain, and a pocket needs closed chains"), "{why}");
++    let report = c.ok("verify", json!({}));
++    assert_eq!(report["ok"], json!(false), "an operation with no toolpath never passes the post gate");
++}
+diff --git a/crates/app/tests/contour_dxf_sketch/sketch_area_rules.rs b/crates/app/tests/contour_dxf_sketch/sketch_area_rules.rs
+new file mode 100644
+index 0000000000..885697385e
+--- /dev/null
++++ b/crates/app/tests/contour_dxf_sketch/sketch_area_rules.rs
+@@ -0,0 +1,280 @@
++//! The refusals and the allowed shapes of 2D Pocket picks on DXF chains (#1867).
++//! Gate map: covers app::operation (area_sketch, job, selection_memo, generate), app::pick, app::sketch_model.
++//! Provenance: synthetic ASCII DXF fixtures and planar geometry.
++
++use super::*;
++
++/// A rectangle as (min x, min y, max x, max y), in mm.
++type Rect = (f64, f64, f64, f64);
++
++/// The tool radius of the 4 mm endmill.
++const R: f64 = 2.0;
++/// Slack for a point against a straight edge.
++const TOL: f64 = 1e-3;
++/// The pocket floor: 3 mm below the top of the 10 mm stock.
++const FLOOR: f64 = 7.0;
++/// Points sampled along each straight floor move.
++const SAMPLES: usize = 8;
++
++/// An open polyline from (70, 10) to (120, 10) to (120, 30), with no closing edge.
++const OPEN_PATH: &str = "0\nLWPOLYLINE\n8\nopen\n90\n3\n70\n0\n10\n70\n20\n10\n10\n120\n20\n10\n10\n120\n20\n30\n";
++
++fn rect_entity(layer: &str, (x0, y0, x1, y1): Rect) -> String {
++    format!(
++        "0\nLWPOLYLINE\n8\n{layer}\n90\n4\n70\n1\n10\n{x0}\n20\n{y0}\n10\n{x1}\n20\n{y0}\n10\n{x1}\n20\n{y1}\n10\n{x0}\n20\n{y1}\n"
++    )
++}
++
++/// A whole ASCII DXF text around the entities, in the format of `plate_dxf`.
++fn drawing(entities: &[String]) -> String {
++    let mut text = String::from("0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n");
++    for entity in entities {
++        text.push_str(entity);
++    }
++    text.push_str("0\nENDSEC\n0\nEOF\n");
++    text
++}
++
++/// A 300 x 240 x 10 mm sheet with the suite's tool, and one profile per entry.
++fn world_with(profiles: &[(&str, Vec<String>)]) -> (World, History) {
++    let world = new_world();
++    let mut history = History::default();
++    let shape = StockShape::Box { dx: 300.0, dy: 240.0, dz: 10.0 };
++    run(&world, &mut history, SetStock::new(&world, shape, Location::default()), "sheet stock");
++    let tool = catalog().into_iter().find(|(n, _)| *n == TOOL).map(|(_, t)| t).expect("catalog tool");
++    run(&world, &mut history, AddTool::new(&world, TOOL, tool), "tool");
++    for (name, entities) in profiles {
++        let text = drawing(entities);
++        let options = DxfOptions { name: Some((*name).into()), ..Default::default() };
++        run(&world, &mut history, ImportDxf::from_bytes(&world, None, &format!("{name}.dxf"), text.as_bytes(), &options), "import dxf");
++    }
++    (world, history)
++}
++
++/// A pocket from its seed. The heights are read from the stock, as a DXF setup requires.
++fn pocket_params(kind: OpType) -> OpParams {
++    let mut params = operation::seed_params(kind.ordinal());
++    match &mut params {
++        OpParams::Pocket { clearance_z, retract_z, top_z, bottom_z, .. }
++        | OpParams::Adaptive2D { clearance_z, retract_z, top_z, bottom_z, .. }
++        | OpParams::Offset2D { clearance_z, retract_z, top_z, bottom_z, .. } => {
++            *clearance_z = Height::of(HeightReference::TopOfStock, 10.0);
++            *retract_z = Some(Height::of(HeightReference::TopOfStock, 5.0));
++            *top_z = Height::of(HeightReference::TopOfStock, 0.0);
++            *bottom_z = Height::of(HeightReference::TopOfStock, -3.0);
++        }
++        _ => {}
++    }
++    params
++}
++
++fn pick(profile: &str, feature: FeatureSel) -> GeoSel {
++    GeoSel { entity: profile.into(), feature }
++}
++
++/// The ids of the chains of `profile` on `layer`, in file order.
++fn chain_ids(world: &World, profile: &str, layer: &str) -> Vec<ChainId> {
++    let (_, sk) = sketch::find(world, profile).expect("profile sketch");
++    sk.data.chains().by_layer(layer).into_iter().map(|c| c.id()).collect()
++}
++
++/// Creates a Pocket on `picks` without generating it.
++fn create_pocket(world: &World, history: &mut History, name: &str, picks: Vec<GeoSel>) {
++    run(world, history, CreateOperation::new(world, name, TOOL, SrcRef::Selection(picks), pocket_params(OpType::Pocket)), "create");
++}
++
++/// Creates the operation and generates it. Returns the first refusal, by name.
++fn refusal_of(world: &World, history: &mut History, name: &str, src: SrcRef, params: OpParams) -> String {
++    match CreateOperation::new(world, name, TOOL, src, params) {
++        Err(e) => return e.to_string(),
++        Ok(cmd) => {
++            history.execute(world, cmd);
++        }
++    }
++    match GenerateOperation::new(world, name) {
++        Err(e) => e.to_string(),
++        Ok(cmd) => {
++            history.execute(world, cmd);
++            panic!("{name}: generation was not refused");
++        }
++    }
++}
++
++/// True when no toolpath landed on the operation `name`, or it does not exist.
++fn no_toolpath(world: &World, name: &str) -> bool {
++    match model::find_by_name(world, name) {
++        Some(entity) => !model::has_toolpath(world, &entity),
++        None => true,
++    }
++}
++
++fn generate(world: &World, history: &mut History, name: &str) {
++    run(world, history, GenerateOperation::new(world, name), "generate");
++    let entity = model::find_by_name(world, name).expect("operation");
++    assert_eq!(operation::status_of(world, &entity), OpStatus::Ok, "{name} should generate");
++}
++
++/// The cut points of an operation: every move that is not a rapid, as (x, y, z).
++fn cut_xyz(world: &World, name: &str) -> Vec<(f64, f64, f64)> {
++    let entity = model::find_by_name(world, name).expect("operation");
++    let cache = model::toolpath_of(world, &entity).expect("cached toolpath");
++    cache
++        .path
++        .moves
++        .iter()
++        .filter(|m| m.kind != MoveKind::Rapid)
++        .map(|m| (m.to.x, m.to.y, m.to.z))
++        .collect()
++}
++
++/// The points to test on the floor: each floor feed end, and samples along each straight floor feed.
++fn floor_points(world: &World, name: &str) -> Vec<(f64, f64)> {
++    let entity = model::find_by_name(world, name).expect("operation");
++    let cache = model::toolpath_of(world, &entity).expect("cached toolpath");
++    let mut points = Vec::new();
++    for m in cache.path.moves.iter().filter(|m| m.kind == MoveKind::Feed && (m.to.z - FLOOR).abs() < 1e-6) {
++        points.push((m.to.x, m.to.y));
++        if m.arc.is_none() {
++            for i in 1..SAMPLES {
++                let t = i as f64 / SAMPLES as f64;
++                points.push((m.from.x + (m.to.x - m.from.x) * t, m.from.y + (m.to.y - m.from.y) * t));
++            }
++        }
++    }
++    assert!(!points.is_empty(), "{name}: no feed at the floor");
++    points
++}
++
++/// Every floor point lies inside `area` and at least the tool radius from its edges.
++fn assert_inside_rect(points: &[(f64, f64)], area: Rect) {
++    for &(x, y) in points {
++        let inside = x >= area.0 + R - TOL && x <= area.2 - R + TOL && y >= area.1 + R - TOL && y <= area.3 - R + TOL;
++        assert!(inside, "cut at ({x}, {y}) leaves the area {area:?}");
++    }
++}
++
++/// The distance from a point to a rectangle. It is zero inside.
++fn dist_to_rect(x: f64, y: f64, r: Rect) -> f64 {
++    let dx = (r.0 - x).max(x - r.2).max(0.0);
++    let dy = (r.1 - y).max(y - r.3).max(0.0);
++    dx.hypot(dy)
++}
++
++/// Every floor point stays the tool radius away from an island rectangle.
++fn assert_clear_of_rect(points: &[(f64, f64)], island: Rect) {
++    for &(x, y) in points {
++        assert!(dist_to_rect(x, y, island) >= R - TOL, "cut at ({x}, {y}) enters the island {island:?}");
++    }
++}
++
++/// The lowest cut is the floor, 3 mm below the top of the stock.
++fn assert_floor(cut: &[(f64, f64, f64)]) {
++    let lowest = cut.iter().map(|p| p.2).fold(f64::INFINITY, f64::min);
++    assert!((lowest - FLOOR).abs() < 1e-6, "lowest cut z {lowest}, expected {FLOOR}");
++}
++
++#[test]
++fn an_open_chain_is_refused_by_name() {
++    let (world, mut history) = world_with(&[("plate", vec![rect_entity("outer", (20.0, 20.0, 80.0, 60.0)), OPEN_PATH.to_owned()])]);
++    let open = chain_ids(&world, "plate", "open")[0];
++    let open_pick = pick("plate", FeatureSel::SketchChain(open));
++    let label = camcraft_app::pick::geo_label(&world, &open_pick);
++    let why = refusal_of(&world, &mut history, "Pocket", SrcRef::Selection(vec![open_pick]), pocket_params(OpType::Pocket));
++    let expected = format!("{label} is an open chain, and a pocket needs closed chains");
++    assert!(why.contains(&expected), "{why}");
++    assert!(no_toolpath(&world, "Pocket"), "no toolpath lands for an open chain");
++}
++
++#[test]
++fn a_whole_profile_pocket_is_refused_with_a_pick_hint() {
++    let (world, mut history) = world_with(&[("plate", vec![rect_entity("outer", (20.0, 20.0, 80.0, 60.0))])]);
++    let why = refusal_of(&world, &mut history, "Pocket", SrcRef::Entity("plate".into()), pocket_params(OpType::Pocket));
++    assert!(why.contains("is not generated yet"), "{why}");
++    assert!(why.contains(". Pick closed chains or a layer to pocket"), "{why}");
++    assert!(no_toolpath(&world, "Pocket"), "no toolpath lands for a whole profile");
++}
++
++#[test]
++fn partly_overlapping_chains_are_refused_by_name_before_generation() {
++    // Two rectangles that share an area of 10 x 10 mm and do not nest.
++    let (world, mut history) = world_with(&[(
++        "plate",
++        vec![rect_entity("left", (-15.0, -5.0, 5.0, 5.0)), rect_entity("right", (-5.0, -5.0, 15.0, 5.0))],
++    )]);
++    let left = pick("plate", FeatureSel::SketchChain(chain_ids(&world, "plate", "left")[0]));
++    let right = pick("plate", FeatureSel::SketchChain(chain_ids(&world, "plate", "right")[0]));
++    let labels = [camcraft_app::pick::geo_label(&world, &left), camcraft_app::pick::geo_label(&world, &right)];
++    let why = refusal_of(&world, &mut history, "Pocket", SrcRef::Selection(vec![left, right]), pocket_params(OpType::Pocket));
++    assert!(why.contains("overlap in part"), "{why}");
++    for label in &labels {
++        assert!(why.contains(label.as_str()), "{why}");
++    }
++    assert!(no_toolpath(&world, "Pocket"), "no toolpath lands for overlapping chains");
++}
++
++#[test]
++fn separate_touching_and_nested_chains_are_allowed() {
++    // Two rectangles apart.
++    let (world, mut history) = world_with(&[(
++        "plate",
++        vec![rect_entity("a", (20.0, 20.0, 30.0, 30.0)), rect_entity("b", (50.0, 20.0, 60.0, 30.0))],
++    )]);
++    let picks = vec![
++        pick("plate", FeatureSel::SketchChain(chain_ids(&world, "plate", "a")[0])),
++        pick("plate", FeatureSel::SketchChain(chain_ids(&world, "plate", "b")[0])),
++    ];
++    create_pocket(&world, &mut history, "Apart", picks);
++    generate(&world, &mut history, "Apart");
++
++    // Two rectangles that share one edge and no area.
++    let (world, mut history) = world_with(&[(
++        "plate",
++        vec![rect_entity("a", (20.0, 20.0, 30.0, 30.0)), rect_entity("b", (30.0, 20.0, 40.0, 30.0))],
++    )]);
++    let picks = vec![
++        pick("plate", FeatureSel::SketchChain(chain_ids(&world, "plate", "a")[0])),
++        pick("plate", FeatureSel::SketchChain(chain_ids(&world, "plate", "b")[0])),
++    ];
++    create_pocket(&world, &mut history, "Touching", picks);
++    generate(&world, &mut history, "Touching");
++
++    // A small rectangle inside a larger one, touching the larger wall from inside.
++    let outer: Rect = (20.0, 20.0, 40.0, 40.0);
++    let inner: Rect = (20.0, 22.0, 25.0, 38.0);
++    let (world, mut history) = world_with(&[("plate", vec![rect_entity("outer", outer), rect_entity("inner", inner)])]);
++    let picks = vec![
++        pick("plate", FeatureSel::SketchChain(chain_ids(&world, "plate", "outer")[0])),
++        pick("plate", FeatureSel::SketchChain(chain_ids(&world, "plate", "inner")[0])),
++    ];
++    let (notes, refusal) = operation::selection_account(&world, None, &picks, &pocket_params(OpType::Pocket));
++    assert!(refusal.is_none(), "{refusal:?}");
++    assert!(notes.iter().any(|n| n == "DXF sketch area: 2 closed chains, 1 as islands"), "{notes:?}");
++    create_pocket(&world, &mut history, "Nested", picks);
++    generate(&world, &mut history, "Nested");
++    assert_floor(&cut_xyz(&world, "Nested"));
++    assert_clear_of_rect(&floor_points(&world, "Nested"), inner);
++}
++
++#[test]
++fn a_loop_of_another_profile_inside_a_picked_loop_is_cleared_not_kept() {
++    let outer: Rect = (20.0, 20.0, 60.0, 60.0);
++    let inner: Rect = (35.0, 35.0, 45.0, 45.0);
++    let (world, mut history) = world_with(&[
++        ("plate", vec![rect_entity("cut", outer)]),
++        ("inner", vec![rect_entity("cut", inner)]),
++    ]);
++    let picks = vec![
++        pick("plate", FeatureSel::SketchChain(chain_ids(&world, "plate", "cut")[0])),
++        pick("inner", FeatureSel::SketchChain(chain_ids(&world, "inner", "cut")[0])),
++    ];
++    let (notes, refusal) = operation::selection_account(&world, None, &picks, &pocket_params(OpType::Pocket));
++    assert!(refusal.is_none(), "{refusal:?}");
++    assert!(notes.iter().any(|n| n == "DXF sketch area: 2 closed chains, 0 as islands"), "{notes:?}");
++
++    create_pocket(&world, &mut history, "Cleared", picks);
++    generate(&world, &mut history, "Cleared");
++    let points = floor_points(&world, "Cleared");
++    assert_inside_rect(&points, outer);
++    let reaches_inside = points.iter().any(|&(x, y)| x > inner.0 && x < inner.2 && y > inner.1 && y < inner.3);
++    assert!(reaches_inside, "the cut reaches inside the other profile's square");
++}
+diff --git a/docs/decisions/1867-sketch-pocket.md b/docs/decisions/1867-sketch-pocket.md
+new file mode 100644
+index 0000000000..e9341deea7
+--- /dev/null
++++ b/docs/decisions/1867-sketch-pocket.md
+@@ -0,0 +1,22 @@
++## #1867 - Pocket, Adaptive2D and Offset2D on DXF sketch chains
++
++**What was decided.** The closed chains and layers that a user picks on a DXF profile become the region of a 2D Pocket, Adaptive2D or Offset2D. One resolver, `operation/area_sketch.rs`, builds this region. The resolver puts the region into the same slot that face picks use.
++
++Nesting is measured by shared area. A chain inside another picked chain of the same profile is an island. Chains of different profiles get no depth. They join by union.
++
++Partly overlapping chains are refused by name. Open chains are refused by name. A pocket on DXF chains takes no tilt.
++
++The region is built by depth. Outer areas are added. Islands are removed. Areas inside an island are added back.
++
++A sketch source gives no permission to cut a kept part. The selection has no part facets, so the keep check judges every part of the setup at generation. The stock simulation gives a sketch pocket no credit. The post re-judges a part added after generation. Tests in `contour_dxf_sketch/sketch_area_kept.rs` pin this.
++
++**Why.** Nest sheets and drawings carry blind pockets as closed contours. Vertex tests misjudge an island that touches its wall. The #1864 review showed that parity across profiles turns a loop into a hole. The #5012 review asked that partly overlapping chains are refused. It also asked that a drawn chain gives no permission to cut a kept part.
++
++**Considered and dropped.**
++
++- A whole profile as the pocket source. A sheet holds many parts.
++- Automatic islands. Only picked chains count as islands.
++- A tolerance field on the pocket kinds. The 2D Contour default of 0.01 mm is used.
++- New default heights for a sketch source.
++
++**Cost to change later.** Low. The resolver is one file. Automatic islands would add the unpicked children of a picked chain.
+diff --git a/site/content/guide/operations/operations-2d.md b/site/content/guide/operations/operations-2d.md
+index 7d724d7953..759882dc7a 100644
+--- a/site/content/guide/operations/operations-2d.md
++++ b/site/content/guide/operations/operations-2d.md
+@@ -52,10 +52,13 @@ Blue shows the operation travel; dashed orange shows approach and retract; gray
+ 
+ A DXF profile belongs to a setup's stock; it is not a solid model. See
+ [Place a DXF profile](@/guide/set-up/setups.md#place-a-dxf-profile).
+-A 2D operation can name the profile as its source, but **generation from
+-its chains is not available yet**. Generate refuses by name and leaves no
+-toolpath. Import a solid model for a job you need to machine now. A
+-profile has no model top or bottom: use stock or fixed height references.
++A 2D operation can name the profile as its source. **2D Contour, Trace,
++Engrave, Slot, 2D Pocket, 2D Adaptive and 2D Offset generate from picked
++chains or layers.** Other 2D kinds refuse by name and leave no toolpath.
++A whole profile is refused as the source of 2D Pocket, Adaptive and
++Offset. Pick its closed chains or a layer. Import a solid model for a job
++you need to machine now. A profile has no model top or bottom: use stock
++or fixed height references.
+ 
+ ## Face
+ 
+@@ -215,6 +218,13 @@ and creates one per row.
+ **Picks:** a floor face or a closed edge chain; an open chain is refused
+ for an include or exclude boundary.
+ 
++On a DXF profile, pick closed chains or a layer of the profile. A chain
++inside another picked chain of the same profile is an island. Open
++chains and partly overlapping chains are refused by name. A pocket on
++DXF chains takes no tilt. Clear the tilt. Set the heights from the
++stock, because a DXF profile has no model heights. 2D Adaptive and 2D
++Offset take the same picks.
++
+ | Tab | Setting | Default |
+ |---|---|---|
+ | Passes | Strategy | Auto (Zigzag, Waterline, Adaptive, Offset rings); Auto takes Waterline for a round outline, Zigzag otherwise |
+@@ -336,7 +346,8 @@ run deeper and faster than a fixed stepover allows. Choose it over Pocket
+ for hard materials or deep roughing; it is Pocket's machinery with the
+ spacing set by the load.
+ 
+-**Picks:** as Pocket.
++**Picks:** as Pocket. On a DXF profile, the picks and refusals of 2D
++Pocket apply.
+ 
+ | Tab | Setting | Default |
+ |---|---|---|
+@@ -412,6 +423,8 @@ wanted rather than a constant load.
+ **Picks:** as Pocket. **Settings:** Stepover 3, Stepdown 5, Stock to leave
+ 0, Entry Helix radius 1.
+ 
++On a DXF profile, 2D Offset takes the same picks as 2D Pocket.
++
+ **Known issue in 0.26.0:** **Inside** and **Outside** on 2D Offset can
+ produce ramped linear cuts and lifts instead of the intended level rings.
+ Inspect these paths before posting; use **Auto** if this affects the job.
+diff --git a/site/content/guide/set-up/setups.md b/site/content/guide/set-up/setups.md
+index 5dd0355806..96ddb23706 100644
+--- a/site/content/guide/set-up/setups.md
++++ b/site/content/guide/set-up/setups.md
+@@ -68,10 +68,11 @@ itself, a missing block and too many copies are refused by name. A
+ damaged file that hides an MPOLYGON or a 3D surface record in a section
+ without geometry is refused, not read without that record.
+ 
+-**Current limit:** a 2D operation can name a profile, but generation from
+-the chains is not available yet. Generate refuses by name and writes no
+-toolpath. A 3D operation needs a solid model. Model-top and model-bottom
+-heights have no value for a profile; use stock or fixed references.
++**Current limit:** 2D Contour, Trace, Engrave, Slot, 2D Pocket, 2D
++Adaptive and 2D Offset generate from picked chains or layers. Other 2D
++kinds refuse by name and write no toolpath. A 3D operation needs a solid
++model. Model-top and model-bottom heights have no value for a profile;
++use stock or fixed references.
+ 
+ **Breaking file change:** profiles require project format version 71 or
+ later. A build that reads only version 70 or earlier refuses a newer file
+@@ -115,10 +116,11 @@ refused by name. The setup must have stock.
+ The result appears with the other **DXF profiles** on the Stock page.
+ Use **Profile X**, **Profile Y**, **Profile angle (deg)** and
+ **Place profile** to move it as described above. Insertion is one undo
+-step. Saving the project keeps the closed shapes. The current profile
+-generation limit above also applies to outline text: an operation can
+-name it as its source, but generation from its chains is not available
+-in this release. It does not produce a machinable text toolpath yet.
++step. Saving the project keeps the closed shapes. An operation can name
++outline text as its source. The generation rules above apply to it. A 2D
++Pocket, Adaptive or Offset clears the picked closed chains of the
++letters. A letter's inner loop (for example in "O") is an island only
++when it is picked too.
+ 
+ ## Linked models
+ 
+
+From 048e92858a13c9a2560d21dc69c6d257ce83437a Mon Sep 17 00:00:00 2001
+From: Marc Britten <11667518+marcbritten@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 12:27:13 -0500
+Subject: [PATCH 2/4] fix(2d): judge only picked chains at the area door
+
+The area door (area_gate) reads selection_refusal when an operation is
+created, edited or given picks. The sketch area branch of
+selection_memo judged a whole profile too, so a 2D Pocket on a whole
+DXF profile could no longer be created. Existing tests and the MCP flow
+(add_operation on the profile, then set_operation_geometry) need that
+step. Now only a selection is judged there. Generate still refuses a
+whole profile with the pick hint.
+
+Open and partly overlapping chains are now refused at the pick, with
+Generate as the backstop. The MCP open-chain test expects the refusal
+at set_operation_geometry. The MCP post test uses the post name
+"Fanuc", as the other MCP tests do, and checks the generate status.
+
+Refs #1867
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/app/src/operation/material_region.rs         |  2 +-
+ crates/app/src/operation/selection_memo.rs          |  3 ++-
+ .../app/tests/contour_dxf_sketch/sketch_area_mcp.rs | 13 ++++++-------
+ docs/decisions/1867-sketch-pocket.md                |  2 ++
+ 4 files changed, 11 insertions(+), 9 deletions(-)
+
+diff --git a/crates/app/src/operation/material_region.rs b/crates/app/src/operation/material_region.rs
+index 5881653b56..6c12916f15 100644
+--- a/crates/app/src/operation/material_region.rs
++++ b/crates/app/src/operation/material_region.rs
+@@ -204,7 +204,7 @@ fn region_turn_core(
+ /// a vanished source in `region_of`.
+ #[must_use]
+ pub fn chains_of(world: &World, op: &Operation) -> Vec<Vec<Point2>> {
+-    // A sketch area has no open runs; its region is the closed chains.
++    // A sketch area has no open runs. Its region is the closed chains.
+     if super::area_sketch::is_sketch_area(world, &op.src, &op.params) {
+         return Vec::new();
+     }
+diff --git a/crates/app/src/operation/selection_memo.rs b/crates/app/src/operation/selection_memo.rs
+index 5df71b2b8d..fed7f7bba0 100644
+--- a/crates/app/src/operation/selection_memo.rs
++++ b/crates/app/src/operation/selection_memo.rs
+@@ -152,7 +152,8 @@ impl Answer {
+             let (notes, refusal, inside) = super::contour_sketch::account(world, src, params);
+             return Self { notes, refusal, inside };
+         }
+-        if super::area_sketch::is_sketch_area(world, src, params) {
++        // #1867: only picked chains are judged here. Generate refuses a whole profile.
++        if matches!(src, SrcRef::Selection(_)) && super::area_sketch::is_sketch_area(world, src, params) {
+             if let Some(why) = crate::sketch_model::source_problem(world, setup, src, params) {
+                 return Self { notes: Vec::new(), refusal: Some(why), inside: None };
+             }
+diff --git a/crates/app/tests/contour_dxf_sketch/sketch_area_mcp.rs b/crates/app/tests/contour_dxf_sketch/sketch_area_mcp.rs
+index 6190d5da95..e805752bb9 100644
+--- a/crates/app/tests/contour_dxf_sketch/sketch_area_mcp.rs
++++ b/crates/app/tests/contour_dxf_sketch/sketch_area_mcp.rs
+@@ -3,8 +3,6 @@
+ //! post_tools, job), app::operation (area_sketch, job, generate).
+ //! Provenance: synthetic ASCII DXF fixtures and planar geometry.
+ 
+-use std::path::Path;
+-
+ use camcraft_app::mcp::Server;
+ use serde_json::{json, Map, Value};
+ 
+@@ -118,13 +116,12 @@ fn over_mcp_a_picked_pocket_generates_verifies_and_posts() {
+     );
+ 
+     let generated = c.ok("generate", json!({ "name": "Pocket" }));
+-    assert!(!generated["generated"].is_null(), "generate reports the operation: {generated}");
++    assert_eq!(generated["generated"][0]["status"], json!("ok"), "{generated}");
+     let report = c.ok("verify", json!({}));
+     assert_eq!(report["ok"], json!(true), "a generated pocket passes verify: {report}");
+ 
+-    let cps = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/posts/fanuc.cps").display().to_string();
+     let nc = dir.join("pocket.nc");
+-    c.ok("post", json!({ "output": nc.display().to_string(), "post": cps }));
++    c.ok("post", json!({ "output": nc.display().to_string(), "post": "Fanuc" }));
+     assert!(nc.exists(), "the post wrote the NC file");
+ }
+ 
+@@ -139,13 +136,15 @@ fn over_mcp_an_open_chain_pick_is_refused_by_name() {
+     let list = c.ok("list_features", json!({ "model": "open", "kinds": ["chains"] }));
+     let open = chain_on(&list, "open");
+     c.ok("add_operation", json!({ "kind": "2D Pocket", "tool": TOOL, "source": "open", "name": "Pocket", "params": pocket_params() }));
+-    c.ok(
++
++    let why = c.refused(
+         "set_operation_geometry",
+         json!({ "operation": "Pocket", "picks": [{ "model": "open", "id": open }] }),
+     );
++    assert!(why.contains("is an open chain, and a pocket needs closed chains"), "{why}");
+ 
+     let why = c.refused("generate", json!({ "name": "Pocket" }));
+-    assert!(why.contains("is an open chain, and a pocket needs closed chains"), "{why}");
++    assert!(why.contains(". Pick closed chains or a layer to pocket"), "{why}");
+     let report = c.ok("verify", json!({}));
+     assert_eq!(report["ok"], json!(false), "an operation with no toolpath never passes the post gate");
+ }
+diff --git a/docs/decisions/1867-sketch-pocket.md b/docs/decisions/1867-sketch-pocket.md
+index e9341deea7..95ec9edf8f 100644
+--- a/docs/decisions/1867-sketch-pocket.md
++++ b/docs/decisions/1867-sketch-pocket.md
+@@ -6,6 +6,8 @@ Nesting is measured by shared area. A chain inside another picked chain of the s
+ 
+ Partly overlapping chains are refused by name. Open chains are refused by name. A pocket on DXF chains takes no tilt.
+ 
++These refusals come at the pick. The area door (`area_gate`) reads the same resolver when an operation is created, edited or given picks. Generate refuses again as a backstop. A whole profile as the source can be created, and Generate refuses it with a pick hint.
++
+ The region is built by depth. Outer areas are added. Islands are removed. Areas inside an island are added back.
+ 
+ A sketch source gives no permission to cut a kept part. The selection has no part facets, so the keep check judges every part of the setup at generation. The stock simulation gives a sketch pocket no credit. The post re-judges a part added after generation. Tests in `contour_dxf_sketch/sketch_area_kept.rs` pin this.
+
+From f1222e14ec7c47ded107557026e08e76d8b4508c Mon Sep 17 00:00:00 2001
+From: Marc Britten <11667518+marcbritten@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 13:39:23 -0500
+Subject: [PATCH 3/4] fix(2d): refuse bad sketch picks at the area door, fix
+ review tests
+
+Review of 048e92858 (egg pool job review-5029), findings 1 to 3.
+
+1. The pick door did not read the sketch resolver. area_gate calls
+   operation::selection_refusal, which judged only a collapse to a line.
+   Now a pocket-family selection of DXF sketch chains goes to
+   area_sketch, so an open chain or a partial overlap is refused when it
+   is created, edited or picked. Generate refuses again as a backstop. The
+   DXF source check (valid_src) still runs first at create. The rules
+   tests now assert the door refusal and the Generate refusal apart.
+2. The kept-part test asserts the reason that really blocks the post:
+   the program simulation's gouge.
+3. The Offset2D test uses a 1.5 mm stepover. The seeded 3 mm is too
+   large for the 4 mm tool.
+
+Docs: the 2D guide and the decision file say that chains of different
+profiles never make islands in each other.
+
+Refs #1867
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/app/src/operation/picks.rs             |  7 +++++
+ .../tests/contour_dxf_sketch/sketch_area.rs   |  4 +++
+ .../contour_dxf_sketch/sketch_area_kept.rs    |  3 +-
+ .../contour_dxf_sketch/sketch_area_rules.rs   | 31 +++++++++++++------
+ docs/decisions/1867-sketch-pocket.md          |  4 +--
+ .../content/guide/operations/operations-2d.md | 12 ++++---
+ 6 files changed, 44 insertions(+), 17 deletions(-)
+
+diff --git a/crates/app/src/operation/picks.rs b/crates/app/src/operation/picks.rs
+index 525460587b..73325a25a9 100644
+--- a/crates/app/src/operation/picks.rs
++++ b/crates/app/src/operation/picks.rs
+@@ -92,6 +92,7 @@ pub fn selection_account(
+ /// whose picked face is too steep are refused before a costly generation.
+ /// Other errors stay with generation (an open run mid-pick is normal while
+ /// building a chain edge by edge).
++/// A pocket-family selection of DXF sketch chains is judged by `area_sketch` (#1867).
+ #[must_use]
+ pub fn selection_refusal(
+     world: &World,
+@@ -102,6 +103,12 @@ pub fn selection_refusal(
+     let SrcRef::Selection(items) = src else {
+         return None;
+     };
++    // #1867: picked DXF sketch chains of a pocket-family op are judged by
++    // the same resolver that Generate uses. An open chain or a partial
++    // overlap is refused here, at the pick, by name.
++    if super::area_sketch::is_sketch_area(world, src, params) {
++        return super::area_sketch::account(world, src, params).1;
++    }
+     let facing_face = matches!(params, OpParams::Face { .. })
+         && items.iter().any(|g| matches!(g.feature, FeatureSel::Face(_)));
+     if !(pocket_family(params) || facing_face) || items.is_empty() {
+diff --git a/crates/app/tests/contour_dxf_sketch/sketch_area.rs b/crates/app/tests/contour_dxf_sketch/sketch_area.rs
+index 209f1aaa73..d40d3c32e5 100644
+--- a/crates/app/tests/contour_dxf_sketch/sketch_area.rs
++++ b/crates/app/tests/contour_dxf_sketch/sketch_area.rs
+@@ -79,6 +79,10 @@ fn pocket_params(kind: OpType) -> OpParams {
+         }
+         _ => {}
+     }
++    // The 4 mm tool reaches at most 2 mm of band for Offset2D: 1.5 mm stays inside it.
++    if let OpParams::Offset2D { stepover, .. } = &mut params {
++        *stepover = 1.5;
++    }
+     params
+ }
+ 
+diff --git a/crates/app/tests/contour_dxf_sketch/sketch_area_kept.rs b/crates/app/tests/contour_dxf_sketch/sketch_area_kept.rs
+index 421ef2d4fb..53da2bba05 100644
+--- a/crates/app/tests/contour_dxf_sketch/sketch_area_kept.rs
++++ b/crates/app/tests/contour_dxf_sketch/sketch_area_kept.rs
+@@ -163,8 +163,9 @@ fn a_kept_part_under_a_sketch_pocket_blocks_the_post() {
+     let out = nc("kept-under");
+     let _ = std::fs::remove_file(&out);
+     let err = posting::post_setup(&world, &out).expect_err("a cut into a kept part never posts");
++    // The program simulation is the first judge that blocks this post.
+     assert!(err.contains("post blocked"), "{err}");
+-    assert!(err.contains("P: move") && err.contains("cuts past the finish surface"), "refused by name: {err}");
++    assert!(err.contains("gouge: program cuts below the model"), "refused by the program sim: {err}");
+     assert!(!out.exists(), "blocked output is never written");
+ }
+ 
+diff --git a/crates/app/tests/contour_dxf_sketch/sketch_area_rules.rs b/crates/app/tests/contour_dxf_sketch/sketch_area_rules.rs
+index 885697385e..b66a307f47 100644
+--- a/crates/app/tests/contour_dxf_sketch/sketch_area_rules.rs
++++ b/crates/app/tests/contour_dxf_sketch/sketch_area_rules.rs
+@@ -83,10 +83,21 @@ fn create_pocket(world: &World, history: &mut History, name: &str, picks: Vec<Ge
+     run(world, history, CreateOperation::new(world, name, TOOL, SrcRef::Selection(picks), pocket_params(OpType::Pocket)), "create");
+ }
+ 
+-/// Creates the operation and generates it. Returns the first refusal, by name.
+-fn refusal_of(world: &World, history: &mut History, name: &str, src: SrcRef, params: OpParams) -> String {
++/// The create door refuses `src` for `name`. Returns the refusal text, and
++/// panics when the create door accepts the pick.
++fn door_refusal_of(world: &World, name: &str, src: SrcRef, params: OpParams) -> String {
+     match CreateOperation::new(world, name, TOOL, src, params) {
+-        Err(e) => return e.to_string(),
++        Err(e) => e.to_string(),
++        Ok(_) => panic!("{name}: the create door did not refuse"),
++    }
++}
++
++/// The create door accepts `src` for `name`, and then only Generate refuses
++/// it. Returns the Generate refusal text. Panics when either door goes the
++/// other way.
++fn generate_refusal_of(world: &World, history: &mut History, name: &str, src: SrcRef, params: OpParams) -> String {
++    match CreateOperation::new(world, name, TOOL, src, params) {
++        Err(e) => panic!("{name}: the create door refused, so generation was not reached: {e}"),
+         Ok(cmd) => {
+             history.execute(world, cmd);
+         }
+@@ -174,12 +185,13 @@ fn assert_floor(cut: &[(f64, f64, f64)]) {
+ }
+ 
+ #[test]
+-fn an_open_chain_is_refused_by_name() {
+-    let (world, mut history) = world_with(&[("plate", vec![rect_entity("outer", (20.0, 20.0, 80.0, 60.0)), OPEN_PATH.to_owned()])]);
++/// An open chain is refused at the create door, by the chain's label, before any generation.
++fn an_open_chain_is_refused_by_name_at_the_pick() {
++    let (world, _) = world_with(&[("plate", vec![rect_entity("outer", (20.0, 20.0, 80.0, 60.0)), OPEN_PATH.to_owned()])]);
+     let open = chain_ids(&world, "plate", "open")[0];
+     let open_pick = pick("plate", FeatureSel::SketchChain(open));
+     let label = camcraft_app::pick::geo_label(&world, &open_pick);
+-    let why = refusal_of(&world, &mut history, "Pocket", SrcRef::Selection(vec![open_pick]), pocket_params(OpType::Pocket));
++    let why = door_refusal_of(&world, "Pocket", SrcRef::Selection(vec![open_pick]), pocket_params(OpType::Pocket));
+     let expected = format!("{label} is an open chain, and a pocket needs closed chains");
+     assert!(why.contains(&expected), "{why}");
+     assert!(no_toolpath(&world, "Pocket"), "no toolpath lands for an open chain");
+@@ -188,23 +200,24 @@ fn an_open_chain_is_refused_by_name() {
+ #[test]
+ fn a_whole_profile_pocket_is_refused_with_a_pick_hint() {
+     let (world, mut history) = world_with(&[("plate", vec![rect_entity("outer", (20.0, 20.0, 80.0, 60.0))])]);
+-    let why = refusal_of(&world, &mut history, "Pocket", SrcRef::Entity("plate".into()), pocket_params(OpType::Pocket));
++    let why = generate_refusal_of(&world, &mut history, "Pocket", SrcRef::Entity("plate".into()), pocket_params(OpType::Pocket));
+     assert!(why.contains("is not generated yet"), "{why}");
+     assert!(why.contains(". Pick closed chains or a layer to pocket"), "{why}");
+     assert!(no_toolpath(&world, "Pocket"), "no toolpath lands for a whole profile");
+ }
+ 
+ #[test]
++/// Partly overlapping chains are refused at the create door, before any generation.
+ fn partly_overlapping_chains_are_refused_by_name_before_generation() {
+     // Two rectangles that share an area of 10 x 10 mm and do not nest.
+-    let (world, mut history) = world_with(&[(
++    let (world, _) = world_with(&[(
+         "plate",
+         vec![rect_entity("left", (-15.0, -5.0, 5.0, 5.0)), rect_entity("right", (-5.0, -5.0, 15.0, 5.0))],
+     )]);
+     let left = pick("plate", FeatureSel::SketchChain(chain_ids(&world, "plate", "left")[0]));
+     let right = pick("plate", FeatureSel::SketchChain(chain_ids(&world, "plate", "right")[0]));
+     let labels = [camcraft_app::pick::geo_label(&world, &left), camcraft_app::pick::geo_label(&world, &right)];
+-    let why = refusal_of(&world, &mut history, "Pocket", SrcRef::Selection(vec![left, right]), pocket_params(OpType::Pocket));
++    let why = door_refusal_of(&world, "Pocket", SrcRef::Selection(vec![left, right]), pocket_params(OpType::Pocket));
+     assert!(why.contains("overlap in part"), "{why}");
+     for label in &labels {
+         assert!(why.contains(label.as_str()), "{why}");
+diff --git a/docs/decisions/1867-sketch-pocket.md b/docs/decisions/1867-sketch-pocket.md
+index 95ec9edf8f..a69b842492 100644
+--- a/docs/decisions/1867-sketch-pocket.md
++++ b/docs/decisions/1867-sketch-pocket.md
+@@ -2,11 +2,11 @@
+ 
+ **What was decided.** The closed chains and layers that a user picks on a DXF profile become the region of a 2D Pocket, Adaptive2D or Offset2D. One resolver, `operation/area_sketch.rs`, builds this region. The resolver puts the region into the same slot that face picks use.
+ 
+-Nesting is measured by shared area. A chain inside another picked chain of the same profile is an island. Chains of different profiles get no depth. They join by union.
++Nesting is measured by shared area. A chain inside another picked chain of the same profile is an island. Chains of different profiles get no depth. They join by union. A picked loop of one profile around an island of another profile clears that island. This is by design: a profile's islands come only from its own picked chains.
+ 
+ Partly overlapping chains are refused by name. Open chains are refused by name. A pocket on DXF chains takes no tilt.
+ 
+-These refusals come at the pick. The area door (`area_gate`) reads the same resolver when an operation is created, edited or given picks. Generate refuses again as a backstop. A whole profile as the source can be created, and Generate refuses it with a pick hint.
++These refusals come at the pick. The area door (`area_gate`, through `selection_refusal`) reads the same resolver when an operation is created, edited or given picks. Generate refuses again as a backstop. A whole profile as the source can be created, and Generate refuses it with a pick hint.
+ 
+ The region is built by depth. Outer areas are added. Islands are removed. Areas inside an island are added back.
+ 
+diff --git a/site/content/guide/operations/operations-2d.md b/site/content/guide/operations/operations-2d.md
+index 759882dc7a..9cff9196b5 100644
+--- a/site/content/guide/operations/operations-2d.md
++++ b/site/content/guide/operations/operations-2d.md
+@@ -219,11 +219,13 @@ and creates one per row.
+ for an include or exclude boundary.
+ 
+ On a DXF profile, pick closed chains or a layer of the profile. A chain
+-inside another picked chain of the same profile is an island. Open
+-chains and partly overlapping chains are refused by name. A pocket on
+-DXF chains takes no tilt. Clear the tilt. Set the heights from the
+-stock, because a DXF profile has no model heights. 2D Adaptive and 2D
+-Offset take the same picks.
++inside another picked chain of the same profile is an island. Chains of
++different profiles never make islands in each other. A picked loop of one
++profile that lies around an island of another profile clears that island
++too. Open chains and partly overlapping chains are refused by name when
++you pick them. A pocket on DXF chains takes no tilt. Clear the tilt. Set
++the heights from the stock, because a DXF profile has no model heights.
++2D Adaptive and 2D Offset take the same picks.
+ 
+ | Tab | Setting | Default |
+ |---|---|---|
+
+From c3132a70bd0b7f673697e8fe55bcfcdc93041ee9 Mon Sep 17 00:00:00 2001
+From: Marc Britten <11667518+marcbritten@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 14:40:42 -0500
+Subject: [PATCH 4/4] test(site): check the sketch operations the DXF guide now
+ names
+
+Review of f1222e14e (egg pool job review-5029-codex-1840), finding 1.
+test_dxf_placement_has_stock_page_drop_and_unit_refusal still required
+the removed text "generation from" in the 2D guide. It now checks the
+current text: the kinds that generate from picked chains or layers, the
+refusal of the other kinds, the refusal of a whole profile as the
+source, and the refusal of partly overlapping chains in the 2D Pocket
+section.
+
+Refs #1867
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ site/tests/test_release_026_guide.py | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/site/tests/test_release_026_guide.py b/site/tests/test_release_026_guide.py
+index ea515e157f..ede9246285 100644
+--- a/site/tests/test_release_026_guide.py
++++ b/site/tests/test_release_026_guide.py
+@@ -48,7 +48,16 @@ def test_dxf_placement_has_stock_page_drop_and_unit_refusal(self):
+             with self.subTest(fact=fact):
+                 self.assertIn(fact, text)
+         self.assertRegex(text, r"(stock (page|tab)|\*\*stock\*\* (page|tab))")
+-        self.assertIn("generation from", page("operations/operations-2d.md"))
++        ops2d = page("operations/operations-2d.md")
++        # #1867: the profile's picked chains generate for these kinds.
++        self.assertIn("generate from picked chains or layers", ops2d)
++        for kind in ("2d contour", "2d pocket", "2d adaptive", "2d offset"):
++            with self.subTest(kind=kind):
++                self.assertIn(kind, ops2d)
++        self.assertIn("refuse by name and leave no toolpath", ops2d)
++        self.assertIn("a whole profile is refused as the source", ops2d)
++        pocket = section("operations/operations-2d.md", "2D Pocket")
++        self.assertIn("partly overlapping chains are refused by name", pocket)
+ 
+     def test_cutting_data_names_nonmetal_materials_and_control(self):
+         text = page("set-up/tools.md")
