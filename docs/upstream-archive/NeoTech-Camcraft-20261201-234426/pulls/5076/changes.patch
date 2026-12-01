@@ -1,0 +1,1393 @@
+From 2c434a25111ba14480590215da73c559eddcb514 Mon Sep 17 00:00:00 2001
+From: sn3ro <zak.darek@gmail.com>
+Date: Tue, 1 Dec 2026 01:32:54 +0000
+Subject: [PATCH 1/2] fix(app, ui): a save into another folder keeps relative
+ model links on their files
+
+A relative model link is read against the folder of the project file
+(#3686). After Save As into another folder the same text named a file
+that is not there, and the link watch said the file cannot be read.
+
+Before such a save, RebaseModelLinks writes each relative link again,
+relative to the new folder (absolute when no relative path joins them),
+as one history step that the save marks clean. A failed save undoes it.
+Absolute links, the digests and a save into the same folder do not
+change. The window, the script and the MCP save all use
+model_link_rebase::save_rebased.
+
+Fixes #3691
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/app/src/commands/mod.rs               |   3 +
+ crates/app/src/commands/model_link_rebase.rs | 138 +++++++++++++++++
+ crates/app/src/script/api.rs                 |   7 +-
+ crates/app/tests/model_link_rebase.rs        | 152 +++++++++++++++++++
+ crates/ui/src/model_link_tests.rs            |  30 +++-
+ crates/ui/src/state.rs                       |  19 ++-
+ docs/decisions/3691-save-as-link.md          |  36 +++++
+ 7 files changed, 381 insertions(+), 4 deletions(-)
+ create mode 100644 crates/app/src/commands/model_link_rebase.rs
+ create mode 100644 crates/app/tests/model_link_rebase.rs
+ create mode 100644 docs/decisions/3691-save-as-link.md
+
+diff --git a/crates/app/src/commands/mod.rs b/crates/app/src/commands/mod.rs
+index 0e912285bc..b586dc2ac2 100644
+--- a/crates/app/src/commands/mod.rs
++++ b/crates/app/src/commands/mod.rs
+@@ -105,6 +105,8 @@ pub mod update_model;
+ pub mod update_model_follow;
+ // #2463: link a model to its source file, or unlink it.
+ pub mod model_link;
++// #3691: a save into another folder keeps relative model links on their files.
++pub mod model_link_rebase;
+ // #1339: a person vouches for a mesh of unknown fidelity.
+ pub mod vouch_fidelity;
+ // #547: a sinker electrode generated from a cavity's picked faces.
+@@ -155,6 +157,7 @@ pub use pattern_folder::{
+     SetPatternMembers,
+ };
+ pub use model_link::SetModelSource;
++pub use model_link_rebase::RebaseModelLinks;
+ pub use repair_model::RepairModel;
+ pub use vouch_fidelity::VouchModelFidelity;
+ pub use ribbon_pins::SetRibbonPins;
+diff --git a/crates/app/src/commands/model_link_rebase.rs b/crates/app/src/commands/model_link_rebase.rs
+new file mode 100644
+index 0000000000..0f487b217f
+--- /dev/null
++++ b/crates/app/src/commands/model_link_rebase.rs
+@@ -0,0 +1,138 @@
++//! RebaseModelLinks (#3691): a save into another folder keeps each
++//! relative model link on the same file. A relative link is read against
++//! the folder of the project file (#3686), so after a save into a new
++//! folder the same text names a file that is not there. Before such a
++//! save, each relative link is written again relative to the new folder;
++//! when no relative path joins the two (another drive), the link becomes
++//! the absolute path. Absolute links and the recorded digests do not
++//! change. One undo step.
++//! Provenance: our own command over the app's model links; the path
++//! arithmetic is plain component work on `std::path`, no file is read.
++
++use std::path::{Component, Path, PathBuf};
++
++use flecs_ecs::prelude::World;
++
++use crate::commands::{Command, History};
++use crate::model;
++use crate::schema::ModelSource;
++
++/// One link rewrite: the model, the source before and after.
++type Rewrite = (String, ModelSource, ModelSource);
++
++pub struct RebaseModelLinks {
++    links: Vec<Rewrite>,
++}
++
++/// `path` with `.` dropped and each `..` taking off the part before it,
++/// made absolute against the working folder. No file is read.
++fn normal(path: &Path) -> PathBuf {
++    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
++    let mut out = PathBuf::new();
++    for c in abs.components() {
++        match c {
++            Component::CurDir => {}
++            Component::ParentDir => {
++                if !out.pop() {
++                    out.push(c);
++                }
++            }
++            other => out.push(other),
++        }
++    }
++    out
++}
++
++/// The link text that names `target` from folder `dir`: a relative path
++/// with `/` between parts (read the same on each system), or the absolute
++/// path when the two have no common root (another drive).
++#[must_use]
++pub fn link_from(dir: &Path, target: &Path) -> String {
++    let (dir, target) = (normal(dir), normal(target));
++    let (d, t): (Vec<Component>, Vec<Component>) = (dir.components().collect(), target.components().collect());
++    let roots = |c: &[Component]| c.iter().take_while(|c| matches!(c, Component::Prefix(_) | Component::RootDir)).count();
++    let (rd, rt) = (roots(&d), roots(&t));
++    if rd != rt || d.get(..rd) != t.get(..rt) {
++        return target.to_string_lossy().into_owned();
++    }
++    let common = d.iter().zip(&t).take_while(|(a, b)| a == b).count();
++    let mut parts: Vec<String> = vec!["..".to_owned(); d.len().saturating_sub(common)];
++    parts.extend(t.iter().skip(common).map(|c| c.as_os_str().to_string_lossy().into_owned()));
++    parts.join("/")
++}
++
++impl RebaseModelLinks {
++    /// The rewrites a save of the project from `from` (the file it was
++    /// opened or last saved as) to `to` needs. `None` when nothing
++    /// changes: a project not saved before, the same folder, or no
++    /// relative link.
++    #[must_use]
++    pub fn new(world: &World, from: Option<&Path>, to: &Path) -> Option<Self> {
++        let old_dir = normal(from?.parent()?);
++        let new_dir = normal(to.parent()?);
++        if old_dir == new_dir {
++            return None;
++        }
++        let links: Vec<Rewrite> = model::model_entities(world)
++            .into_iter()
++            .filter(|(_, e)| !model::is_stock(world, e))
++            .filter_map(|(name, e)| {
++                let prev = crate::model_source::of(world, &e)?;
++                if !Path::new(&prev.path).is_relative() || prev.path.is_empty() {
++                    return None;
++                }
++                let path = link_from(&new_dir, &old_dir.join(&prev.path));
++                (path != prev.path).then(|| (name, prev.clone(), ModelSource { path, sha256: prev.sha256 }))
++            })
++            .collect();
++        (!links.is_empty()).then_some(RebaseModelLinks { links })
++    }
++
++    /// How many links the command rewrites.
++    #[must_use]
++    pub fn count(&self) -> usize {
++        self.links.len()
++    }
++
++    fn write(&self, world: &World, after: bool) {
++        for (name, before, next) in &self.links {
++            if let Some(e) = model::find_by_name(world, name) {
++                crate::model_source::set(world, &e, Some(if after { next } else { before }));
++            }
++        }
++    }
++}
++
++impl Command for RebaseModelLinks {
++    fn apply(&self, world: &World) {
++        self.write(world, true);
++    }
++
++    fn invert(&self, world: &World) {
++        self.write(world, false);
++    }
++}
++
++/// The save law of #3691, for each save door (the window, the script and
++/// MCP): run the rewrites `from` -> `to` need as one history step, then
++/// `save`. A failed save undoes the step, so the links stay right for the
++/// project file that is still current. Returns the save's result and the
++/// number of links rewritten.
++pub fn save_rebased<E>(
++    world: &World,
++    history: &mut History,
++    from: Option<&Path>,
++    to: &Path,
++    save: impl FnOnce(&World) -> Result<(), E>,
++) -> (Result<(), E>, usize) {
++    let rebase = RebaseModelLinks::new(world, from, to);
++    let count = rebase.as_ref().map_or(0, RebaseModelLinks::count);
++    if let Some(cmd) = rebase {
++        history.execute(world, cmd);
++    }
++    let result = save(world);
++    if result.is_err() && count > 0 {
++        history.undo(world);
++    }
++    (result, count)
++}
+diff --git a/crates/app/src/script/api.rs b/crates/app/src/script/api.rs
+index b11c399cd2..df53f704ba 100644
+--- a/crates/app/src/script/api.rs
++++ b/crates/app/src/script/api.rs
+@@ -55,7 +55,12 @@ pub(crate) fn v_save(env: &mut Env, args: Vec<Value>) -> Result<Value, String> {
+     };
+     crate::project::refuse_read_only_save(env.doc_path.as_deref(), env.doc_read_only, &path)?;
+     super::save_guard::check(env.doc_stamp.as_ref(), &path, args.get(1))?;
+-    crate::project::save(&env.world, &path).map_err(|e| e.to_string())?;
++    // #3691: a save into another folder keeps relative model links on
++    // their files (one history step, undone when the save fails).
++    let (saved, _) = crate::commands::model_link_rebase::save_rebased(&env.world, &mut env.history, env.doc_path.as_deref(), &path, |w| {
++        crate::project::save(w, &path)
++    });
++    saved.map_err(|e| e.to_string())?;
+     env.doc_stamp = crate::project::DiskStamp::of(&path);
+     env.doc_path = Some(path.clone());
+     env.doc_read_only = false;
+diff --git a/crates/app/tests/model_link_rebase.rs b/crates/app/tests/model_link_rebase.rs
+new file mode 100644
+index 0000000000..072eb18f38
+--- /dev/null
++++ b/crates/app/tests/model_link_rebase.rs
+@@ -0,0 +1,152 @@
++//! #3691: a save into another folder keeps each relative model link on the
++//! same file. The link is written again relative to the new folder as one
++//! undo step, the saved file has the new text, and the link still reads the
++//! file from there; absolute links and a save into the same folder change
++//! nothing; a failed save leaves the links and the history as they were.
++//! The script and MCP save door obeys the same law.
++//! Provenance: our own fixtures over our own commands.
++//!
++//! Gate map (#3691): covers app::commands::model_link_rebase, app::project
++//! (save), app::script::api (v_save), app::mcp::tools (save_project).
++
++use std::path::{Path, PathBuf};
++
++use flecs_ecs::prelude::World;
++use serde_json::{json, Value};
++
++use camcraft_app::commands::model_link_rebase::{link_from, save_rebased};
++use camcraft_app::commands::{History, ImportModel, RebaseModelLinks};
++use camcraft_app::mcp::Server;
++use camcraft_app::schema::ModelSource;
++use camcraft_app::world::new_world;
++use camcraft_app::{model, model_source, project};
++
++fn testdata(name: &str) -> PathBuf {
++    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/models").join(name)
++}
++
++/// A temporary root with `old/parts/part.stl` (a copy of `cube.stl`) and an
++/// empty `new/` folder.
++struct Root(PathBuf);
++
++impl Root {
++    fn new(tag: &str) -> Self {
++        let root = std::env::temp_dir().join(format!("camcraft-3691-{tag}-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&root);
++        std::fs::create_dir_all(root.join("old/parts")).expect("old/parts");
++        std::fs::create_dir_all(root.join("new")).expect("new");
++        std::fs::copy(testdata("cube.stl"), root.join("old/parts/part.stl")).expect("copy cube");
++        Root(root)
++    }
++    fn at(&self, rel: &str) -> PathBuf {
++        self.0.join(rel)
++    }
++}
++
++impl Drop for Root {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_dir_all(&self.0);
++    }
++}
++
++fn source_of(world: &World, name: &str) -> Option<ModelSource> {
++    model::find_by_name(world, name).and_then(|e| model_source::of(world, &e))
++}
++
++/// The model `part` imported, its link made relative to `old/`.
++fn linked_relative(root: &Root) -> (World, History) {
++    let world = new_world();
++    let mut h = History::default();
++    h.execute(&world, ImportModel::new(&root.at("old/parts/part.stl")).expect("import"));
++    let e = model::find_by_name(&world, "part").expect("part");
++    let src = model_source::of(&world, &e).expect("linked");
++    model_source::set(&world, &e, Some(&ModelSource { path: "parts/part.stl".into(), ..src }));
++    h.mark_clean();
++    (world, h)
++}
++
++#[test]
++fn the_link_text_from_a_folder_is_relative_with_slashes() {
++    let base = std::env::temp_dir().join("camcraft-3691-paths");
++    assert_eq!(link_from(&base.join("a"), &base.join("a/parts/x.stl")), "parts/x.stl");
++    assert_eq!(link_from(&base.join("new"), &base.join("old/parts/x.stl")), "../old/parts/x.stl");
++    assert_eq!(link_from(&base.join("a/b/c"), &base.join("a/x.stl")), "../../x.stl");
++    assert_eq!(link_from(&base.join("a"), &base.join("a/./b/../x.stl")), "x.stl", "dots are read, not kept");
++}
++
++#[test]
++fn a_save_into_another_folder_rewrites_the_relative_link_as_one_undo_step() {
++    let root = Root::new("save");
++    let (world, mut h) = linked_relative(&root);
++    let sha = source_of(&world, "part").expect("linked").sha256;
++    let (from, to) = (root.at("old/job.camproj"), root.at("new/job.camproj"));
++    let (saved, count) = save_rebased(&world, &mut h, Some(&from), &to, |w| project::save(w, &to));
++    saved.expect("saved");
++    assert_eq!(count, 1);
++    let now = source_of(&world, "part").expect("still linked");
++    assert_eq!(now.path, "../old/parts/part.stl");
++    assert_eq!(now.sha256, sha, "the digest does not change");
++    assert!(to.parent().expect("folder").join(&now.path).is_file(), "the link reads the same file from the new folder");
++    // The saved file has the new text.
++    let reopened = new_world();
++    project::load(&reopened, &to).expect("load");
++    assert_eq!(source_of(&reopened, "part").map(|s| s.path).as_deref(), Some("../old/parts/part.stl"));
++    // One undo step puts the old text back.
++    assert!(h.undo(&world));
++    assert_eq!(source_of(&world, "part").map(|s| s.path).as_deref(), Some("parts/part.stl"));
++}
++
++#[test]
++fn absolute_links_the_same_folder_and_a_new_project_change_nothing() {
++    let root = Root::new("same");
++    let (world, _) = linked_relative(&root);
++    assert!(RebaseModelLinks::new(&world, Some(&root.at("old/a.camproj")), &root.at("old/b.camproj")).is_none(), "same folder");
++    assert!(RebaseModelLinks::new(&world, None, &root.at("new/a.camproj")).is_none(), "a project not saved before");
++    let e = model::find_by_name(&world, "part").expect("part");
++    let abs = root.at("old/parts/part.stl").to_string_lossy().into_owned();
++    let src = model_source::of(&world, &e).expect("linked");
++    model_source::set(&world, &e, Some(&ModelSource { path: abs, ..src }));
++    assert!(RebaseModelLinks::new(&world, Some(&root.at("old/a.camproj")), &root.at("new/a.camproj")).is_none(), "an absolute link");
++}
++
++#[test]
++fn a_failed_save_leaves_the_link_and_the_history_as_they_were() {
++    let root = Root::new("fail");
++    let (world, mut h) = linked_relative(&root);
++    let (from, to) = (root.at("old/job.camproj"), root.at("missing/job.camproj"));
++    let (saved, count) = save_rebased(&world, &mut h, Some(&from), &to, |w| project::save(w, &to));
++    assert!(saved.is_err(), "a save into a missing folder fails");
++    assert_eq!(count, 1, "the rewrite was tried");
++    assert_eq!(source_of(&world, "part").map(|s| s.path).as_deref(), Some("parts/part.stl"), "the link is back");
++    assert!(!h.is_dirty(), "the history is back at the saved point");
++}
++
++fn call(server: &mut Server, id: i64, name: &str, args: Value) -> Value {
++    let reply = server
++        .handle(&json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": name, "arguments": args } }))
++        .expect("a request gets a response");
++    let result = &reply["result"];
++    assert!(result["isError"] != json!(true), "{name} refused: {reply}");
++    result["structuredContent"].clone()
++}
++
++fn mcp_link(server: &mut Server, id: i64) -> Option<String> {
++    let job = call(server, id, "get_job", json!({}));
++    job["models"].as_array()?.iter().find(|m| m["name"] == json!("part"))?["source"]["path"].as_str().map(str::to_owned)
++}
++
++#[test]
++fn the_mcp_save_into_another_folder_rewrites_the_relative_link_too() {
++    let root = Root::new("mcp");
++    let (world, _) = linked_relative(&root);
++    let from = root.at("old/job.camproj");
++    project::save(&world, &from).expect("save the relative project");
++    let mut server = Server::new();
++    call(&mut server, 1, "open_project", json!({ "path": from }));
++    assert_eq!(mcp_link(&mut server, 2).as_deref(), Some("parts/part.stl"));
++    let to = root.at("new/job.camproj");
++    call(&mut server, 3, "save_project", json!({ "path": to }));
++    assert_eq!(mcp_link(&mut server, 4).as_deref(), Some("../old/parts/part.stl"));
++    call(&mut server, 5, "undo", json!({}));
++    assert_eq!(mcp_link(&mut server, 6).as_deref(), Some("parts/part.stl"), "one undo step");
++}
+diff --git a/crates/ui/src/model_link_tests.rs b/crates/ui/src/model_link_tests.rs
+index e2c74eebf0..f58a3e19d8 100644
+--- a/crates/ui/src/model_link_tests.rs
++++ b/crates/ui/src/model_link_tests.rs
+@@ -4,8 +4,10 @@
+ //! a missing file leaves the model as it is and is said one time; Unlink
+ //! stops the check; the frame timer comes back while a model is linked.
+ //!
++//! #3691: Save As into another folder keeps a relative link on its file.
++//!
+ //! Gate map (M4.4): covers ui::model_link_watch, ui::state (finish_import
+-//! link landing, UnlinkModel), ui::egui_app::fixture_menu (Unlink row).
++//! link landing, UnlinkModel, save_project_path), ui::egui_app::fixture_menu (Unlink row).
+ //! Provenance: our own tests.
+ 
+ use std::cell::Cell;
+@@ -276,3 +278,29 @@ fn unlink_stops_the_check_and_undo_links_again() {
+     tick(&mut state, &mut at, 2);
+     assert_eq!(rev(&state), 2, "linked again, the changed file is imported: {}", state.status);
+ }
++
++/// #3691: Save As into another folder writes the relative link again, as
++/// one history step that the save marks clean, so the link watch still
++/// reads the same file from the new folder and sees its changes.
++#[test]
++fn save_as_into_another_folder_keeps_a_relative_link_on_its_file() {
++    let dir = Dir::new("save-as");
++    let mut state = linked_job(&dir.part());
++    relink(&state, "part.stl");
++    state.project_path = Some(dir.0.join("job.camproj"));
++    let copy = dir.0.join("copy");
++    std::fs::create_dir_all(&copy).expect("copy folder");
++    state.run(CommandKind::SaveProjectFile(copy.join("job.camproj")));
++    state.settle();
++    assert_eq!(link_text(&state).as_deref(), Some("../part.stl"), "{}", state.status);
++    assert!(state.status.contains("1 relative model link(s) written again for the new folder"), "{}", state.status);
++    assert!(!state.history.is_dirty(), "the save marks the history clean");
++    state.status = String::from("saved");
++    let mut at = Instant::now() + INTERVAL;
++    tick(&mut state, &mut at, 2);
++    assert_eq!(state.status, "saved", "no link error from the new folder");
++    dir.write(10.0, 10.0, 8.0);
++    tick(&mut state, &mut at, 2);
++    assert_eq!(rev(&state), 2, "a change of the file is seen from the new folder: {}", state.status);
++    assert_eq!(link_text(&state).as_deref(), Some("../part.stl"), "the import again keeps the new text");
++}
+diff --git a/crates/ui/src/state.rs b/crates/ui/src/state.rs
+index 7baa6c82b9..1df7f935c1 100644
+--- a/crates/ui/src/state.rs
++++ b/crates/ui/src/state.rs
+@@ -4919,12 +4919,27 @@ impl State {
+         if !self.may_save_over(&path) {
+             return;
+         }
+-        match project::save(&self.world, &path) {
++        // #3691: a save into another folder keeps relative model links on
++        // their files (one history step, undone when the save fails).
++        let (saved, rebased) = camcraft_app::commands::model_link_rebase::save_rebased(
++            &self.world,
++            &mut self.history,
++            self.project_path.as_deref(),
++            &path,
++            |w| project::save(w, &path),
++        );
++        if rebased > 0 {
++            self.doc_version += 1;
++        }
++        match saved {
+             Ok(()) => {
+                 // What is on disk now matches the history position (#107).
+                 self.history.mark_clean();
+                 self.save_guard.stamp = camcraft_app::project::DiskStamp::of(&path);
+-                self.status = format!("saved {}", path.display());
++                self.status = match rebased {
++                    0 => format!("saved {}", path.display()),
++                    n => format!("saved {} - {n} relative model link(s) written again for the new folder", path.display()),
++                };
+                 self.note_recent(camcraft_app::recent::RecentKind::Project, &path);
+                 self.project_path = Some(path);
+                 self.project_read_only = false;
+diff --git a/docs/decisions/3691-save-as-link.md b/docs/decisions/3691-save-as-link.md
+new file mode 100644
+index 0000000000..8d83f851f7
+--- /dev/null
++++ b/docs/decisions/3691-save-as-link.md
+@@ -0,0 +1,36 @@
++## #3691 - Save into another folder keeps relative model links on their files
++
++**What was decided:** the first of the two behaviours the issue offers. The
++stored path changes so that the link still reaches the same file.
++
++- Before a save to a project file in another folder, the new command
++  `RebaseModelLinks` writes each relative link again, relative to the new
++  folder (`parts/x.stl` saved from `old/` into `new/` becomes
++  `../old/parts/x.stl`). The parts are joined with `/`, which each system
++  reads. When no relative path joins the two folders (another drive), the
++  link becomes the absolute path.
++- Absolute links, the recorded SHA-256 and a save into the same folder do
++  not change. A project that was never saved has no folder to read a
++  relative link against, so its first save changes nothing.
++- The rewrite is one history step (Everything Is a Command), executed just
++  before the file is written; the save then marks the history clean. Undo
++  after the save puts the old text back, as for any step.
++- A failed save undoes the step, so the links stay right for the project
++  file that is still current.
++- One law for each save door: the window (`State::save_project_path`) and
++  the script and MCP save (`cam.save`, `save_project`) both call
++  `model_link_rebase::save_rebased`. The status line of the window says how
++  many links it wrote again.
++
++**Dropped:**
++
++- A message only ("the link is relative to the old folder"). It names the
++  cause but leaves the user to fix each link by hand.
++- Absolute links at each save. A project folder that moves as a whole (a
++  copy to another computer, the catalog cases) needs relative links.
++- A rewrite outside the history (`execute_ephemeral`). Then the undo of an
++  earlier link command would bring back a text that names no file, and the
++  change would be the one model field that the history does not see.
++
++**Cost to change later:** small. The law is in one function and one
++command; a setting for "absolute links" would be a branch in `link_from`.
+
+From a6854e82acedf44eb290f1a56c96b19a4e6e8637 Mon Sep 17 00:00:00 2001
+From: sn3ro <zak.darek@gmail.com>
+Date: Tue, 1 Dec 2026 05:21:16 +0000
+Subject: [PATCH 2/2] fix(app, ui): a rewritten model link keeps its folder
+ through undo, redo and a live save
+
+Review of PR #5076:
+- A failed save puts the links back and leaves the history as it was:
+  the rewrite enters the history only when the save succeeds, so no redo
+  step is added and a pending one is kept.
+- Each rewritten link records the folder its text is read against
+  (ModelSource::base, not saved). Undo after a Save As restores the old
+  text with the old folder, and a live MCP save (the window keeps its own
+  file) leaves the window reading the same file. model_source::resolve is
+  the one reader; the window's link check and re-import use it.
+- The relative text is made from folders read through the file system
+  (canonicalize), so a `..` after a symlink keeps its meaning. A file or
+  folder that cannot be read gives the absolute path with its `..` kept.
+- The tests join the model_link directory suite (model_link/rebase.rs).
+
+Fixes #3691
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/app/src/commands/import_model.rs      |   2 +-
+ crates/app/src/commands/model_link_rebase.rs | 117 +++++----
+ crates/app/src/model_source.rs               |  18 +-
+ crates/app/src/project/source_dto.rs         |   2 +-
+ crates/app/src/schema.rs                     |   7 +
+ crates/app/tests/model_link.rs               |   8 +-
+ crates/app/tests/model_link/rebase.rs        | 257 +++++++++++++++++++
+ crates/app/tests/model_link_rebase.rs        | 152 -----------
+ crates/ui/src/model_link_watch.rs            |  34 +--
+ crates/ui/src/state.rs                       |   4 +-
+ docs/decisions/3691-save-as-link.md          |  33 ++-
+ 11 files changed, 403 insertions(+), 231 deletions(-)
+ create mode 100644 crates/app/tests/model_link/rebase.rs
+ delete mode 100644 crates/app/tests/model_link_rebase.rs
+
+diff --git a/crates/app/src/commands/import_model.rs b/crates/app/src/commands/import_model.rs
+index 591876478b..0c1b5ebdb7 100644
+--- a/crates/app/src/commands/import_model.rs
++++ b/crates/app/src/commands/import_model.rs
+@@ -84,7 +84,7 @@ impl ImportModel {
+         {
+             let (graded, sha256) = import::load_model_open_sourced(path, budget, units)?;
+             let mut cmd = Self::graded(path, graded, facet_budget);
+-            cmd.source = Some(crate::schema::ModelSource { path: path.to_string_lossy().into_owned(), sha256 });
++            cmd.source = Some(crate::schema::ModelSource { path: path.to_string_lossy().into_owned(), sha256, base: None });
+             Ok(cmd)
+         }
+         #[cfg(target_arch = "wasm32")]
+diff --git a/crates/app/src/commands/model_link_rebase.rs b/crates/app/src/commands/model_link_rebase.rs
+index 0f487b217f..d6e654fb71 100644
+--- a/crates/app/src/commands/model_link_rebase.rs
++++ b/crates/app/src/commands/model_link_rebase.rs
+@@ -2,12 +2,16 @@
+ //! relative model link on the same file. A relative link is read against
+ //! the folder of the project file (#3686), so after a save into a new
+ //! folder the same text names a file that is not there. Before such a
+-//! save, each relative link is written again relative to the new folder;
+-//! when no relative path joins the two (another drive), the link becomes
+-//! the absolute path. Absolute links and the recorded digests do not
+-//! change. One undo step.
+-//! Provenance: our own command over the app's model links; the path
+-//! arithmetic is plain component work on `std::path`, no file is read.
++//! save, each relative link is written again relative to the new folder,
++//! and the link records that folder (`ModelSource::base`): an undo, a redo
++//! and a save from another door (the live MCP bridge) then read the same
++//! file, whatever folder the window holds. When the file or the folder
++//! cannot be read, or no relative path joins the two (another drive), the
++//! link becomes the absolute path. Absolute links and the recorded digests
++//! do not change. One undo step, recorded only when the save succeeds.
++//! Provenance: our own command over the app's model links; plain component
++//! work on `std::path` over `std::fs::canonicalize` folders, so a symlink
++//! keeps the meaning that the file system gives it.
+ 
+ use std::path::{Component, Path, PathBuf};
+ 
+@@ -24,36 +28,44 @@ pub struct RebaseModelLinks {
+     links: Vec<Rewrite>,
+ }
+ 
+-/// `path` with `.` dropped and each `..` taking off the part before it,
+-/// made absolute against the working folder. No file is read.
+-fn normal(path: &Path) -> PathBuf {
+-    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+-    let mut out = PathBuf::new();
+-    for c in abs.components() {
+-        match c {
+-            Component::CurDir => {}
+-            Component::ParentDir => {
+-                if !out.pop() {
+-                    out.push(c);
+-                }
+-            }
+-            other => out.push(other),
+-        }
++/// `path` made absolute against the working folder. No `..` is folded:
++/// across a symlink that would change the file it names.
++fn absolute(path: &Path) -> PathBuf {
++    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
++}
++
++/// The folder of the file `path` (the working folder for a bare name).
++fn folder_of(path: &Path) -> Option<PathBuf> {
++    let dir = path.parent()?;
++    Some(absolute(if dir.as_os_str().is_empty() { Path::new(".") } else { dir }))
++}
++
++/// True when `a` and `b` are one folder on disk (the same text when either
++/// cannot be read).
++fn same_folder(a: &Path, b: &Path) -> bool {
++    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
++        (Ok(a), Ok(b)) => a == b,
++        _ => absolute(a) == absolute(b),
+     }
+-    out
+ }
+ 
+ /// The link text that names `target` from folder `dir`: a relative path
+-/// with `/` between parts (read the same on each system), or the absolute
+-/// path when the two have no common root (another drive).
++/// with `/` between parts (read the same on each system). The two are read
++/// through the file system first (each symlink resolved), so each `..` of
++/// the text is the folder above on disk. When either cannot be read (a
++/// missing file or folder) or the two have no common root (another
++/// drive), the text is `target` as an absolute path, with its `..` kept.
+ #[must_use]
+ pub fn link_from(dir: &Path, target: &Path) -> String {
+-    let (dir, target) = (normal(dir), normal(target));
++    let as_is = || absolute(target).to_string_lossy().into_owned();
++    let (Ok(dir), Ok(target)) = (std::fs::canonicalize(dir), std::fs::canonicalize(target)) else {
++        return as_is();
++    };
+     let (d, t): (Vec<Component>, Vec<Component>) = (dir.components().collect(), target.components().collect());
+     let roots = |c: &[Component]| c.iter().take_while(|c| matches!(c, Component::Prefix(_) | Component::RootDir)).count();
+     let (rd, rt) = (roots(&d), roots(&t));
+     if rd != rt || d.get(..rd) != t.get(..rt) {
+-        return target.to_string_lossy().into_owned();
++        return as_is();
+     }
+     let common = d.iter().zip(&t).take_while(|(a, b)| a == b).count();
+     let mut parts: Vec<String> = vec!["..".to_owned(); d.len().saturating_sub(common)];
+@@ -63,26 +75,32 @@ pub fn link_from(dir: &Path, target: &Path) -> String {
+ 
+ impl RebaseModelLinks {
+     /// The rewrites a save of the project from `from` (the file it was
+-    /// opened or last saved as) to `to` needs. `None` when nothing
+-    /// changes: a project not saved before, the same folder, or no
+-    /// relative link.
++    /// opened or last saved as) to `to` needs. A link is read against its
++    /// own folder (`base`), else against the folder of `from`. `None` when
++    /// nothing changes: no relative link, or each one already in the
++    /// folder of `to`, or a relative link with no folder to read it from
++    /// (a project not saved before).
+     #[must_use]
+     pub fn new(world: &World, from: Option<&Path>, to: &Path) -> Option<Self> {
+-        let old_dir = normal(from?.parent()?);
+-        let new_dir = normal(to.parent()?);
+-        if old_dir == new_dir {
+-            return None;
+-        }
++        let new_dir = folder_of(to)?;
++        let new_base = std::fs::canonicalize(&new_dir).unwrap_or_else(|_| new_dir.clone());
++        let from_dir = from.and_then(folder_of);
+         let links: Vec<Rewrite> = model::model_entities(world)
+             .into_iter()
+             .filter(|(_, e)| !model::is_stock(world, e))
+             .filter_map(|(name, e)| {
+                 let prev = crate::model_source::of(world, &e)?;
+-                if !Path::new(&prev.path).is_relative() || prev.path.is_empty() {
++                if prev.path.is_empty() || !Path::new(&prev.path).is_relative() {
+                     return None;
+                 }
+-                let path = link_from(&new_dir, &old_dir.join(&prev.path));
+-                (path != prev.path).then(|| (name, prev.clone(), ModelSource { path, sha256: prev.sha256 }))
++                let base = prev.base.clone().or_else(|| from_dir.clone())?;
++                if same_folder(&base, &new_dir) {
++                    return None;
++                }
++                let path = link_from(&new_dir, &base.join(&prev.path));
++                let before = ModelSource { base: Some(base), ..prev.clone() };
++                let next = ModelSource { path, sha256: prev.sha256, base: Some(new_base.clone()) };
++                Some((name, before, next))
+             })
+             .collect();
+         (!links.is_empty()).then_some(RebaseModelLinks { links })
+@@ -114,10 +132,11 @@ impl Command for RebaseModelLinks {
+ }
+ 
+ /// The save law of #3691, for each save door (the window, the script and
+-/// MCP): run the rewrites `from` -> `to` need as one history step, then
+-/// `save`. A failed save undoes the step, so the links stay right for the
+-/// project file that is still current. Returns the save's result and the
+-/// number of links rewritten.
++/// MCP): write the rewrites `from` -> `to` needs, then `save`. Only a save
++/// that succeeds records them, as one history step. A failed save puts
++/// the links back and leaves the history as it was: no redo step is added
++/// and none is lost. Returns the save's result and the number of links
++/// rewritten (0 when the save failed).
+ pub fn save_rebased<E>(
+     world: &World,
+     history: &mut History,
+@@ -125,14 +144,16 @@ pub fn save_rebased<E>(
+     to: &Path,
+     save: impl FnOnce(&World) -> Result<(), E>,
+ ) -> (Result<(), E>, usize) {
+-    let rebase = RebaseModelLinks::new(world, from, to);
+-    let count = rebase.as_ref().map_or(0, RebaseModelLinks::count);
+-    if let Some(cmd) = rebase {
+-        history.execute(world, cmd);
+-    }
++    let Some(rebase) = RebaseModelLinks::new(world, from, to) else {
++        return (save(world), 0);
++    };
++    rebase.apply(world);
+     let result = save(world);
+-    if result.is_err() && count > 0 {
+-        history.undo(world);
++    rebase.invert(world);
++    if result.is_err() {
++        return (result, 0);
+     }
++    let count = rebase.count();
++    history.execute(world, rebase);
+     (result, count)
+ }
+diff --git a/crates/app/src/model_source.rs b/crates/app/src/model_source.rs
+index 4b8f70c51e..545ba9873d 100644
+--- a/crates/app/src/model_source.rs
++++ b/crates/app/src/model_source.rs
+@@ -38,10 +38,24 @@ pub fn set(world: &World, entity: &Entity, src: Option<&ModelSource>) {
+     }
+ }
+ 
++/// The file a link names (#3686, #3691). A relative link is read against
++/// the folder the link records (`base`, set by a save into another
++/// folder), else against the folder of the open project file `project`.
++/// An absolute link, or a relative one with neither folder, keeps the
++/// path as it is.
++#[must_use]
++pub fn resolve(src: &ModelSource, project: Option<&Path>) -> std::path::PathBuf {
++    let p = Path::new(&src.path);
++    match src.base.as_deref().or_else(|| project.and_then(Path::parent)) {
++        Some(dir) if p.is_relative() => dir.join(p),
++        _ => p.to_path_buf(),
++    }
++}
++
+ /// The source record for the bytes `data` read from `path`.
+ #[must_use]
+ pub fn of_bytes(path: &Path, data: &[u8]) -> Option<ModelSource> {
+-    digest(data).map(|sha256| ModelSource { path: path.to_string_lossy().into_owned(), sha256 })
++    digest(data).map(|sha256| ModelSource { path: path.to_string_lossy().into_owned(), sha256, base: None })
+ }
+ 
+ /// Read `path` and give its source record. An unreadable file is an error
+@@ -61,7 +75,7 @@ pub fn read(path: &Path) -> Result<ModelSource, String> {
+             Some(got) => hash.update(got),
+         }
+     }
+-    Ok(ModelSource { path: path.to_string_lossy().into_owned(), sha256: hash.finish_hex() })
++    Ok(ModelSource { path: path.to_string_lossy().into_owned(), sha256: hash.finish_hex(), base: None })
+ }
+ 
+ /// A browser has no file to read again.
+diff --git a/crates/app/src/project/source_dto.rs b/crates/app/src/project/source_dto.rs
+index ff382cad42..af9d3b7a70 100644
+--- a/crates/app/src/project/source_dto.rs
++++ b/crates/app/src/project/source_dto.rs
+@@ -24,7 +24,7 @@ impl SourceDto {
+ 
+     #[must_use]
+     pub fn to_source(&self) -> ModelSource {
+-        ModelSource { path: self.path.clone(), sha256: self.sha256.clone() }
++        ModelSource { path: self.path.clone(), sha256: self.sha256.clone(), base: None }
+     }
+ 
+     /// A source row is a model's, names a file, and holds a SHA-256 digest
+diff --git a/crates/app/src/schema.rs b/crates/app/src/schema.rs
+index 1036b55794..c4d03e682a 100644
+--- a/crates/app/src/schema.rs
++++ b/crates/app/src/schema.rs
+@@ -139,6 +139,13 @@ pub struct StepSource(pub String);
+ pub struct ModelSource {
+     pub path: String,
+     pub sha256: String,
++    /// #3691: the folder that a relative `path` is read against. `None`
++    /// is the folder of the open project file (#3686), which is what each
++    /// loaded or new link means. A save into another folder writes the
++    /// text again and records the folder here, so an undo, a redo or a
++    /// save from another door (live MCP) reads the same file. Never saved:
++    /// the project file holds the text, read against its own folder.
++    pub base: Option<std::path::PathBuf>,
+ }
+ 
+ /// The hole of a model imported from a STEP closed shell that meshes open
+diff --git a/crates/app/tests/model_link.rs b/crates/app/tests/model_link.rs
+index 61a29896e8..6ac03c6928 100644
+--- a/crates/app/tests/model_link.rs
++++ b/crates/app/tests/model_link.rs
+@@ -18,6 +18,10 @@
+ //! never a cached one (`facet_order`); covers app::commands::update_model_follow,
+ //! app::commands::update_model (with_source_faces, summary), app::project
+ //! (source_faces_dto), app::source_faces, app::posting (review clause).
++//! #3691 (`model_link/rebase`): a save into another folder keeps each
++//! relative link on its file, through undo, redo, a failed save, a live
++//! MCP save and a symlink; covers app::commands::model_link_rebase,
++//! app::model_source (resolve), app::mcp::live.
+ //! Lane shape (M4.4): all tests here run in seconds.
+ 
+ mod area_support;
+@@ -29,6 +33,8 @@ mod follow;
+ mod face_record;
+ #[path = "model_link/facet_order.rs"]
+ mod facet_order;
++#[path = "model_link/rebase.rs"]
++mod rebase;
+ 
+ use std::path::{Path, PathBuf};
+ 
+@@ -100,7 +106,7 @@ fn an_update_trades_the_link_and_undo_restores_it() {
+     let dir = Dir::new("update");
+     let (world, mut h) = imported(&dir);
+     let before = source_of(&world, "part").expect("linked");
+-    let other = ModelSource { path: "/elsewhere/part.stl".into(), sha256: "a".repeat(64) };
++    let other = ModelSource { path: "/elsewhere/part.stl".into(), sha256: "a".repeat(64), base: None };
+     let mesh = ImportModel::new(&testdata("cube.stl")).expect("mesh").mesh;
+     h.execute(&world, UpdateModel::new(&world, "part", mesh.clone()).expect("update").with_source(Some(other.clone())));
+     assert_eq!(source_of(&world, "part"), Some(other));
+diff --git a/crates/app/tests/model_link/rebase.rs b/crates/app/tests/model_link/rebase.rs
+new file mode 100644
+index 0000000000..a24a9e2bf2
+--- /dev/null
++++ b/crates/app/tests/model_link/rebase.rs
+@@ -0,0 +1,257 @@
++//! #3691: a save into another folder keeps each relative model link on the
++//! same file. The link is written again relative to the new folder as one
++//! undo step and records that folder, so an undo, a redo and a live MCP
++//! save read the same file whatever folder the window holds. A symlink in
++//! the link keeps its meaning. Absolute links and a save into the same
++//! folder change nothing; a failed save leaves the links and the whole
++//! history (its redo steps too) as they were. The script and MCP save
++//! doors obey the same law.
++//! Provenance: our own fixtures over our own commands.
++//!
++//! Gate map (#3691): covers app::commands::model_link_rebase,
++//! app::model_source (resolve), app::project (save), app::script::api
++//! (v_save), app::mcp::tools (save_project), app::mcp::live.
++
++use std::path::{Path, PathBuf};
++
++use flecs_ecs::prelude::World;
++use serde_json::{json, Value};
++
++use camcraft_app::commands::model_link_rebase::{link_from, save_rebased};
++use camcraft_app::commands::{History, ImportModel, RebaseModelLinks, SetModelSource};
++use camcraft_app::mcp::{answer_live_with, LiveGate, LiveOptions, Server};
++use camcraft_app::schema::ModelSource;
++use camcraft_app::world::new_world;
++use camcraft_app::{model, model_source, project};
++
++use super::{source_of, testdata};
++
++/// A temporary root with `old/parts/part.stl` (a copy of `cube.stl`) and an
++/// empty `new/` folder.
++struct Root(PathBuf);
++
++impl Root {
++    fn new(tag: &str) -> Self {
++        let root = std::env::temp_dir().join(format!("camcraft-3691-{tag}-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&root);
++        std::fs::create_dir_all(root.join("old/parts")).expect("old/parts");
++        std::fs::create_dir_all(root.join("new")).expect("new");
++        std::fs::copy(testdata("cube.stl"), root.join("old/parts/part.stl")).expect("copy cube");
++        Root(root)
++    }
++    fn at(&self, rel: &str) -> PathBuf {
++        self.0.join(rel)
++    }
++    /// The linked file, as the file system names it.
++    fn part(&self) -> PathBuf {
++        std::fs::canonicalize(self.at("old/parts/part.stl")).expect("the part file")
++    }
++}
++
++impl Drop for Root {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_dir_all(&self.0);
++    }
++}
++
++/// The model `part` imported, its link made relative to `old/`.
++fn linked_relative(root: &Root) -> (World, History) {
++    let world = new_world();
++    let mut h = History::default();
++    h.execute(&world, ImportModel::new(&root.at("old/parts/part.stl")).expect("import"));
++    let e = model::find_by_name(&world, "part").expect("part");
++    let src = model_source::of(&world, &e).expect("linked");
++    model_source::set(&world, &e, Some(&ModelSource { path: "parts/part.stl".into(), ..src }));
++    h.mark_clean();
++    (world, h)
++}
++
++/// The file the link of `part` names, read as a window that holds the
++/// project file `project` reads it (`None`: no such file).
++fn names(world: &World, project: &Path) -> Option<PathBuf> {
++    let src = source_of(world, "part")?;
++    std::fs::canonicalize(model_source::resolve(&src, Some(project))).ok()
++}
++
++fn link_text(world: &World) -> Option<String> {
++    source_of(world, "part").map(|s| s.path)
++}
++
++#[test]
++fn the_link_text_from_a_folder_is_relative_with_slashes() {
++    let root = Root::new("paths");
++    std::fs::create_dir_all(root.at("a/b/c")).expect("a/b/c");
++    assert_eq!(link_from(&root.at("old"), &root.at("old/parts/part.stl")), "parts/part.stl");
++    assert_eq!(link_from(&root.at("new"), &root.at("old/parts/part.stl")), "../old/parts/part.stl");
++    assert_eq!(link_from(&root.at("a/b/c"), &root.at("old/parts/part.stl")), "../../../old/parts/part.stl");
++    assert_eq!(link_from(&root.at("new"), &root.at("old/./parts/../parts/part.stl")), "../old/parts/part.stl", "dots are read through the file system");
++    let missing = root.at("old/parts/gone.stl");
++    assert_eq!(link_from(&root.at("new"), &missing), missing.to_string_lossy(), "a missing file keeps its absolute path");
++}
++
++#[test]
++fn a_save_into_another_folder_rewrites_the_relative_link_as_one_undo_step() {
++    let root = Root::new("save");
++    let (world, mut h) = linked_relative(&root);
++    let sha = source_of(&world, "part").expect("linked").sha256;
++    let (from, to) = (root.at("old/job.camproj"), root.at("new/job.camproj"));
++    let (saved, count) = save_rebased(&world, &mut h, Some(&from), &to, |w| project::save(w, &to));
++    saved.expect("saved");
++    assert_eq!(count, 1);
++    let now = source_of(&world, "part").expect("still linked");
++    assert_eq!(now.path, "../old/parts/part.stl");
++    assert_eq!(now.sha256, sha, "the digest does not change");
++    assert_eq!(names(&world, &to), Some(root.part()), "the link reads the same file from the new folder");
++    // The saved file has the new text, read against its own folder.
++    let reopened = new_world();
++    project::load(&reopened, &to).expect("load");
++    assert_eq!(link_text(&reopened).as_deref(), Some("../old/parts/part.stl"));
++    assert_eq!(names(&reopened, &to), Some(root.part()));
++    // One undo step puts the old text back.
++    assert!(h.undo(&world));
++    assert_eq!(link_text(&world).as_deref(), Some("parts/part.stl"));
++}
++
++#[test]
++fn undo_and_redo_after_a_save_as_keep_the_link_on_its_file() {
++    let root = Root::new("undo");
++    let (world, mut h) = linked_relative(&root);
++    let (from, to) = (root.at("old/job.camproj"), root.at("new/job.camproj"));
++    save_rebased(&world, &mut h, Some(&from), &to, |w| project::save(w, &to)).0.expect("saved");
++    // The window now holds `to`; the old text must still name the file.
++    assert!(h.undo(&world));
++    assert_eq!(link_text(&world).as_deref(), Some("parts/part.stl"));
++    assert_eq!(names(&world, &to), Some(root.part()), "undo: the old text is read against its old folder");
++    assert!(h.redo(&world));
++    assert_eq!(link_text(&world).as_deref(), Some("../old/parts/part.stl"));
++    assert_eq!(names(&world, &to), Some(root.part()), "redo");
++    assert_eq!(names(&world, &from), Some(root.part()), "a window at the old file reads the same file");
++    // A save after the undo goes from the link's own folder.
++    assert!(h.undo(&world));
++    let back = root.at("old/again.camproj");
++    save_rebased(&world, &mut h, Some(&to), &back, |w| project::save(w, &back)).0.expect("saved again");
++    let reopened = new_world();
++    project::load(&reopened, &back).expect("load");
++    assert_eq!(link_text(&reopened).as_deref(), Some("parts/part.stl"));
++    assert_eq!(names(&reopened, &back), Some(root.part()));
++}
++
++#[test]
++fn absolute_links_the_same_folder_and_a_new_project_change_nothing() {
++    let root = Root::new("same");
++    let (world, _) = linked_relative(&root);
++    assert!(RebaseModelLinks::new(&world, Some(&root.at("old/a.camproj")), &root.at("old/b.camproj")).is_none(), "same folder");
++    assert!(RebaseModelLinks::new(&world, None, &root.at("new/a.camproj")).is_none(), "a project not saved before");
++    let e = model::find_by_name(&world, "part").expect("part");
++    let abs = root.at("old/parts/part.stl").to_string_lossy().into_owned();
++    let src = model_source::of(&world, &e).expect("linked");
++    model_source::set(&world, &e, Some(&ModelSource { path: abs, ..src }));
++    assert!(RebaseModelLinks::new(&world, Some(&root.at("old/a.camproj")), &root.at("new/a.camproj")).is_none(), "an absolute link");
++}
++
++#[test]
++fn a_failed_save_leaves_the_link_and_the_history_as_they_were() {
++    let root = Root::new("fail");
++    let (world, mut h) = linked_relative(&root);
++    let (from, to) = (root.at("old/job.camproj"), root.at("missing/job.camproj"));
++    let done = h.done_len();
++    // An empty redo stack stays empty.
++    let (saved, count) = save_rebased(&world, &mut h, Some(&from), &to, |w| project::save(w, &to));
++    assert!(saved.is_err(), "a save into a missing folder fails");
++    assert_eq!(count, 0, "no link was rewritten");
++    assert_eq!(link_text(&world).as_deref(), Some("parts/part.stl"), "the link is back");
++    assert!(!h.is_dirty(), "the history is at the saved point");
++    assert_eq!(h.done_len(), done, "no step was added");
++    assert!(!h.can_redo(), "a failed save makes no redo step");
++    // A pending redo step stays and still redoes.
++    h.execute(&world, SetModelSource::unlink(&world, "part").expect("unlink"));
++    assert!(h.undo(&world));
++    assert!(h.can_redo());
++    let (saved, _) = save_rebased(&world, &mut h, Some(&from), &to, |w| project::save(w, &to));
++    assert!(saved.is_err());
++    assert_eq!(h.done_len(), done);
++    assert!(h.redo(&world), "the pending unlink is kept");
++    assert_eq!(source_of(&world, "part"), None, "and it redoes");
++}
++
++#[test]
++fn a_live_mcp_save_as_keeps_the_window_link_on_its_file() {
++    let root = Root::new("live");
++    let (world, mut h) = linked_relative(&root);
++    let from = root.at("old/job.camproj");
++    project::save(&world, &from).expect("save the relative project");
++    std::fs::create_dir_all(root.at("new/nested")).expect("new/nested");
++    let to = root.at("new/nested/job.camproj");
++    let args = json!({ "path": to });
++    let line = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "save_project", "arguments": args } }).to_string();
++    let options = LiveOptions { gate: LiveGate::allow_once("save_project", args.clone()), ..LiveOptions::default() };
++    // The window holds `from` and keeps it: the live bridge saves a copy.
++    let answer = answer_live_with(&world, &mut h, Some(&from), &line, &options);
++    let reply: Value = serde_json::from_str(answer.reply.as_deref().unwrap_or("{}")).expect("a reply");
++    assert!(reply["result"]["isError"] != json!(true), "{reply}");
++    assert!(to.is_file(), "the copy is written");
++    assert_eq!(link_text(&world).as_deref(), Some("../../old/parts/part.stl"));
++    assert_eq!(names(&world, &from), Some(root.part()), "the window at its old file reads the same file");
++    let copy = new_world();
++    project::load(&copy, &to).expect("load the copy");
++    assert_eq!(names(&copy, &to), Some(root.part()), "the copy reads it from its own folder");
++    assert!(h.undo(&world), "the window's Ctrl+Z undoes the agent's rewrite");
++    assert_eq!(names(&world, &from), Some(root.part()));
++}
++
++/// The text `old/alias/../part.stl` with `old/alias -> other/deep` names
++/// `other/part.stl` on disk. Folding the `..` first would name
++/// `old/part.stl`, which is not there.
++#[cfg(unix)]
++#[test]
++fn a_symlink_in_the_link_keeps_its_meaning() {
++    let root = Root::new("symlink");
++    std::fs::create_dir_all(root.at("other/deep")).expect("other/deep");
++    std::fs::copy(testdata("cube.stl"), root.at("other/part.stl")).expect("copy cube");
++    std::os::unix::fs::symlink(root.at("other/deep"), root.at("old/alias")).expect("symlink");
++    let file = std::fs::canonicalize(root.at("other/part.stl")).expect("other/part.stl");
++    let world = new_world();
++    let mut h = History::default();
++    h.execute(&world, ImportModel::new(&root.at("other/part.stl")).expect("import"));
++    let e = model::find_by_name(&world, "part").expect("part");
++    let src = model_source::of(&world, &e).expect("linked");
++    model_source::set(&world, &e, Some(&ModelSource { path: "alias/../part.stl".into(), ..src }));
++    let (from, to) = (root.at("old/job.camproj"), root.at("new/job.camproj"));
++    assert_eq!(names(&world, &from), Some(file.clone()), "the fixture reads other/part.stl");
++    save_rebased(&world, &mut h, Some(&from), &to, |w| project::save(w, &to)).0.expect("saved");
++    assert_eq!(link_text(&world).as_deref(), Some("../other/part.stl"));
++    assert_eq!(names(&world, &to), Some(file.clone()));
++    let reopened = new_world();
++    project::load(&reopened, &to).expect("load");
++    assert_eq!(names(&reopened, &to), Some(file));
++}
++
++fn call(server: &mut Server, id: i64, name: &str, args: Value) -> Value {
++    let reply = server
++        .handle(&json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": name, "arguments": args } }))
++        .expect("a request gets a response");
++    let result = &reply["result"];
++    assert!(result["isError"] != json!(true), "{name} refused: {reply}");
++    result["structuredContent"].clone()
++}
++
++fn mcp_link(server: &mut Server, id: i64) -> Option<String> {
++    let job = call(server, id, "get_job", json!({}));
++    job["models"].as_array()?.iter().find(|m| m["name"] == json!("part"))?["source"]["path"].as_str().map(str::to_owned)
++}
++
++#[test]
++fn the_mcp_save_into_another_folder_rewrites_the_relative_link_too() {
++    let root = Root::new("mcp");
++    let (world, _) = linked_relative(&root);
++    let from = root.at("old/job.camproj");
++    project::save(&world, &from).expect("save the relative project");
++    let mut server = Server::new();
++    call(&mut server, 1, "open_project", json!({ "path": from }));
++    assert_eq!(mcp_link(&mut server, 2).as_deref(), Some("parts/part.stl"));
++    let to = root.at("new/job.camproj");
++    call(&mut server, 3, "save_project", json!({ "path": to }));
++    assert_eq!(mcp_link(&mut server, 4).as_deref(), Some("../old/parts/part.stl"));
++    call(&mut server, 5, "undo", json!({}));
++    assert_eq!(mcp_link(&mut server, 6).as_deref(), Some("parts/part.stl"), "one undo step");
++}
+diff --git a/crates/app/tests/model_link_rebase.rs b/crates/app/tests/model_link_rebase.rs
+deleted file mode 100644
+index 072eb18f38..0000000000
+--- a/crates/app/tests/model_link_rebase.rs
++++ /dev/null
+@@ -1,152 +0,0 @@
+-//! #3691: a save into another folder keeps each relative model link on the
+-//! same file. The link is written again relative to the new folder as one
+-//! undo step, the saved file has the new text, and the link still reads the
+-//! file from there; absolute links and a save into the same folder change
+-//! nothing; a failed save leaves the links and the history as they were.
+-//! The script and MCP save door obeys the same law.
+-//! Provenance: our own fixtures over our own commands.
+-//!
+-//! Gate map (#3691): covers app::commands::model_link_rebase, app::project
+-//! (save), app::script::api (v_save), app::mcp::tools (save_project).
+-
+-use std::path::{Path, PathBuf};
+-
+-use flecs_ecs::prelude::World;
+-use serde_json::{json, Value};
+-
+-use camcraft_app::commands::model_link_rebase::{link_from, save_rebased};
+-use camcraft_app::commands::{History, ImportModel, RebaseModelLinks};
+-use camcraft_app::mcp::Server;
+-use camcraft_app::schema::ModelSource;
+-use camcraft_app::world::new_world;
+-use camcraft_app::{model, model_source, project};
+-
+-fn testdata(name: &str) -> PathBuf {
+-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/models").join(name)
+-}
+-
+-/// A temporary root with `old/parts/part.stl` (a copy of `cube.stl`) and an
+-/// empty `new/` folder.
+-struct Root(PathBuf);
+-
+-impl Root {
+-    fn new(tag: &str) -> Self {
+-        let root = std::env::temp_dir().join(format!("camcraft-3691-{tag}-{}", std::process::id()));
+-        let _ = std::fs::remove_dir_all(&root);
+-        std::fs::create_dir_all(root.join("old/parts")).expect("old/parts");
+-        std::fs::create_dir_all(root.join("new")).expect("new");
+-        std::fs::copy(testdata("cube.stl"), root.join("old/parts/part.stl")).expect("copy cube");
+-        Root(root)
+-    }
+-    fn at(&self, rel: &str) -> PathBuf {
+-        self.0.join(rel)
+-    }
+-}
+-
+-impl Drop for Root {
+-    fn drop(&mut self) {
+-        let _ = std::fs::remove_dir_all(&self.0);
+-    }
+-}
+-
+-fn source_of(world: &World, name: &str) -> Option<ModelSource> {
+-    model::find_by_name(world, name).and_then(|e| model_source::of(world, &e))
+-}
+-
+-/// The model `part` imported, its link made relative to `old/`.
+-fn linked_relative(root: &Root) -> (World, History) {
+-    let world = new_world();
+-    let mut h = History::default();
+-    h.execute(&world, ImportModel::new(&root.at("old/parts/part.stl")).expect("import"));
+-    let e = model::find_by_name(&world, "part").expect("part");
+-    let src = model_source::of(&world, &e).expect("linked");
+-    model_source::set(&world, &e, Some(&ModelSource { path: "parts/part.stl".into(), ..src }));
+-    h.mark_clean();
+-    (world, h)
+-}
+-
+-#[test]
+-fn the_link_text_from_a_folder_is_relative_with_slashes() {
+-    let base = std::env::temp_dir().join("camcraft-3691-paths");
+-    assert_eq!(link_from(&base.join("a"), &base.join("a/parts/x.stl")), "parts/x.stl");
+-    assert_eq!(link_from(&base.join("new"), &base.join("old/parts/x.stl")), "../old/parts/x.stl");
+-    assert_eq!(link_from(&base.join("a/b/c"), &base.join("a/x.stl")), "../../x.stl");
+-    assert_eq!(link_from(&base.join("a"), &base.join("a/./b/../x.stl")), "x.stl", "dots are read, not kept");
+-}
+-
+-#[test]
+-fn a_save_into_another_folder_rewrites_the_relative_link_as_one_undo_step() {
+-    let root = Root::new("save");
+-    let (world, mut h) = linked_relative(&root);
+-    let sha = source_of(&world, "part").expect("linked").sha256;
+-    let (from, to) = (root.at("old/job.camproj"), root.at("new/job.camproj"));
+-    let (saved, count) = save_rebased(&world, &mut h, Some(&from), &to, |w| project::save(w, &to));
+-    saved.expect("saved");
+-    assert_eq!(count, 1);
+-    let now = source_of(&world, "part").expect("still linked");
+-    assert_eq!(now.path, "../old/parts/part.stl");
+-    assert_eq!(now.sha256, sha, "the digest does not change");
+-    assert!(to.parent().expect("folder").join(&now.path).is_file(), "the link reads the same file from the new folder");
+-    // The saved file has the new text.
+-    let reopened = new_world();
+-    project::load(&reopened, &to).expect("load");
+-    assert_eq!(source_of(&reopened, "part").map(|s| s.path).as_deref(), Some("../old/parts/part.stl"));
+-    // One undo step puts the old text back.
+-    assert!(h.undo(&world));
+-    assert_eq!(source_of(&world, "part").map(|s| s.path).as_deref(), Some("parts/part.stl"));
+-}
+-
+-#[test]
+-fn absolute_links_the_same_folder_and_a_new_project_change_nothing() {
+-    let root = Root::new("same");
+-    let (world, _) = linked_relative(&root);
+-    assert!(RebaseModelLinks::new(&world, Some(&root.at("old/a.camproj")), &root.at("old/b.camproj")).is_none(), "same folder");
+-    assert!(RebaseModelLinks::new(&world, None, &root.at("new/a.camproj")).is_none(), "a project not saved before");
+-    let e = model::find_by_name(&world, "part").expect("part");
+-    let abs = root.at("old/parts/part.stl").to_string_lossy().into_owned();
+-    let src = model_source::of(&world, &e).expect("linked");
+-    model_source::set(&world, &e, Some(&ModelSource { path: abs, ..src }));
+-    assert!(RebaseModelLinks::new(&world, Some(&root.at("old/a.camproj")), &root.at("new/a.camproj")).is_none(), "an absolute link");
+-}
+-
+-#[test]
+-fn a_failed_save_leaves_the_link_and_the_history_as_they_were() {
+-    let root = Root::new("fail");
+-    let (world, mut h) = linked_relative(&root);
+-    let (from, to) = (root.at("old/job.camproj"), root.at("missing/job.camproj"));
+-    let (saved, count) = save_rebased(&world, &mut h, Some(&from), &to, |w| project::save(w, &to));
+-    assert!(saved.is_err(), "a save into a missing folder fails");
+-    assert_eq!(count, 1, "the rewrite was tried");
+-    assert_eq!(source_of(&world, "part").map(|s| s.path).as_deref(), Some("parts/part.stl"), "the link is back");
+-    assert!(!h.is_dirty(), "the history is back at the saved point");
+-}
+-
+-fn call(server: &mut Server, id: i64, name: &str, args: Value) -> Value {
+-    let reply = server
+-        .handle(&json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": name, "arguments": args } }))
+-        .expect("a request gets a response");
+-    let result = &reply["result"];
+-    assert!(result["isError"] != json!(true), "{name} refused: {reply}");
+-    result["structuredContent"].clone()
+-}
+-
+-fn mcp_link(server: &mut Server, id: i64) -> Option<String> {
+-    let job = call(server, id, "get_job", json!({}));
+-    job["models"].as_array()?.iter().find(|m| m["name"] == json!("part"))?["source"]["path"].as_str().map(str::to_owned)
+-}
+-
+-#[test]
+-fn the_mcp_save_into_another_folder_rewrites_the_relative_link_too() {
+-    let root = Root::new("mcp");
+-    let (world, _) = linked_relative(&root);
+-    let from = root.at("old/job.camproj");
+-    project::save(&world, &from).expect("save the relative project");
+-    let mut server = Server::new();
+-    call(&mut server, 1, "open_project", json!({ "path": from }));
+-    assert_eq!(mcp_link(&mut server, 2).as_deref(), Some("parts/part.stl"));
+-    let to = root.at("new/job.camproj");
+-    call(&mut server, 3, "save_project", json!({ "path": to }));
+-    assert_eq!(mcp_link(&mut server, 4).as_deref(), Some("../old/parts/part.stl"));
+-    call(&mut server, 5, "undo", json!({}));
+-    assert_eq!(mcp_link(&mut server, 6).as_deref(), Some("parts/part.stl"), "one undo step");
+-}
+diff --git a/crates/ui/src/model_link_watch.rs b/crates/ui/src/model_link_watch.rs
+index 3f4fba32ce..9f0efbb7c2 100644
+--- a/crates/ui/src/model_link_watch.rs
++++ b/crates/ui/src/model_link_watch.rs
+@@ -15,6 +15,7 @@ use std::time::{Duration, SystemTime};
+ // The clock seam (#31): std's Instant panics in the browser build.
+ use camcraft_app::clock::Instant;
+ use camcraft_app::model;
++use camcraft_app::schema::ModelSource;
+ use flecs_ecs::prelude::World;
+ 
+ use crate::state::{CommandKind, State};
+@@ -37,35 +38,28 @@ pub struct LinkWatch {
+     acted: HashMap<String, String>,
+ }
+ 
+-/// The linked models: name, source path and recorded digest.
+-fn linked(world: &World) -> Vec<(String, String, String)> {
++/// The linked models: name and source record.
++fn linked(world: &World) -> Vec<(String, ModelSource)> {
+     model::model_entities(world)
+         .into_iter()
+         .filter(|(_, e)| !model::is_stock(world, e))
+-        .filter_map(|(n, e)| camcraft_app::model_source::of(world, &e).map(|s| (n, s.path, s.sha256)))
++        .filter_map(|(n, e)| camcraft_app::model_source::of(world, &e).map(|s| (n, s)))
+         .collect()
+ }
+ 
+-/// The file a link names (#3686). A relative link is read against the
+-/// folder of the open project file, not the working directory of the
+-/// process. An absolute link, or a project not saved yet, keeps the path
+-/// as it is.
+-pub(crate) fn resolve(path: &str, project: Option<&Path>) -> PathBuf {
+-    let p = Path::new(path);
+-    match project.and_then(Path::parent) {
+-        Some(dir) if p.is_relative() => dir.join(p),
+-        _ => p.to_path_buf(),
+-    }
++/// The file a link names: [`camcraft_app::model_source::resolve`] (the
++/// link's own folder, else the project folder; #3686, #3691).
++pub(crate) fn resolve(src: &ModelSource, project: Option<&Path>) -> PathBuf {
++    camcraft_app::model_source::resolve(src, project)
+ }
+ 
+-/// The model linked to the file at `path`, if one is, and the link text it
++/// The model linked to the file at `path`, if one is, and the link it
+ /// records: a re-import of that file lands on it, whatever the file's name
+-/// says, and keeps the link as it was written.
+-pub(crate) fn linked_to(world: &World, path: &Path, project: Option<&Path>) -> Option<(String, String)> {
++/// says, and keeps the link as it was written (text and folder).
++pub(crate) fn linked_to(world: &World, path: &Path, project: Option<&Path>) -> Option<(String, ModelSource)> {
+     linked(world)
+         .into_iter()
+-        .find(|(_, p, _)| p.as_str() == path.to_string_lossy() || resolve(p, project) == path)
+-        .map(|(n, p, _)| (n, p))
++        .find(|(_, s)| s.path.as_str() == path.to_string_lossy() || resolve(s, project) == path)
+ }
+ 
+ /// True when the frame timer must come back for the next check.
+@@ -83,13 +77,13 @@ pub(crate) fn check(state: &mut State, now: Instant) {
+         return;
+     }
+     let project = state.project_path.clone();
+-    for (name, link, sha256) in linked(&state.world) {
++    for (name, link) in linked(&state.world) {
+         let path = resolve(&link, project.as_deref());
+         match now_digest(&mut state.link_watch, &name, &path) {
+             Ok(digest) => {
+                 state.link_watch.said.remove(&name);
+                 let Some(digest) = digest else { continue };
+-                if digest == sha256 || state.link_watch.acted.get(&name) == Some(&digest) {
++                if digest == link.sha256 || state.link_watch.acted.get(&name) == Some(&digest) {
+                     continue;
+                 }
+                 state.link_watch.acted.insert(name.clone(), digest);
+diff --git a/crates/ui/src/state.rs b/crates/ui/src/state.rs
+index 1df7f935c1..89a53c9bab 100644
+--- a/crates/ui/src/state.rs
++++ b/crates/ui/src/state.rs
+@@ -4591,7 +4591,9 @@ impl State {
+                     Some((linked, link)) => {
+                         let mut command = if linked == command.name { command } else { command.renamed(&linked) };
+                         if let Some(source) = command.source.as_mut() {
+-                            source.path = link;
++                            // #3691: the folder the text is read against rides too.
++                            source.path = link.path;
++                            source.base = link.base;
+                         }
+                         command
+                     }
+diff --git a/docs/decisions/3691-save-as-link.md b/docs/decisions/3691-save-as-link.md
+index 8d83f851f7..8c215cdf17 100644
+--- a/docs/decisions/3691-save-as-link.md
++++ b/docs/decisions/3691-save-as-link.md
+@@ -12,11 +12,24 @@ stored path changes so that the link still reaches the same file.
+ - Absolute links, the recorded SHA-256 and a save into the same folder do
+   not change. A project that was never saved has no folder to read a
+   relative link against, so its first save changes nothing.
+-- The rewrite is one history step (Everything Is a Command), executed just
+-  before the file is written; the save then marks the history clean. Undo
+-  after the save puts the old text back, as for any step.
+-- A failed save undoes the step, so the links stay right for the project
+-  file that is still current.
++- The rewrite is one history step (Everything Is a Command). It is written
++  just before the file is written, and it goes into the history only when
++  the save succeeds; the save then marks the history clean.
++- A failed save puts the links back and leaves the history as it was: it
++  adds no redo step and it keeps a pending one (review of PR #5076).
++- Each rewritten link records the folder that its text is read against
++  (`ModelSource::base`, never saved in the project file; `None` is the
++  project folder, as before). The undo puts the old text back with the old
++  folder, so the link still names its file while the window holds the new
++  file. A live MCP save into another folder (the window keeps its own
++  file) rewrites the shared links, and the window reads the same file
++  through the recorded folder. `model_source::resolve` is the one reader;
++  the window's link check uses it.
++- The path work reads the file and the folder through the file system
++  (`std::fs::canonicalize`) before it makes the relative text. A `..`
++  after a symlink then keeps the meaning that the system gives it. When
++  the file or the folder cannot be read, the link becomes the absolute
++  path with its `..` kept.
+ - One law for each save door: the window (`State::save_project_path`) and
+   the script and MCP save (`cam.save`, `save_project`) both call
+   `model_link_rebase::save_rebased`. The status line of the window says how
+@@ -28,9 +41,19 @@ stored path changes so that the link still reaches the same file.
+   cause but leaves the user to fix each link by hand.
+ - Absolute links at each save. A project folder that moves as a whole (a
+   copy to another computer, the catalog cases) needs relative links.
++- A lexical fold of `.` and `..` (the first version of this PR). Across a
++  symlink it changes the file that a link names.
++- Absolute paths in the world, made relative only in the file. It changes
++  each door that reads a link (get_job, the scripts) and the load of each
++  project file; the recorded folder is one field on the link.
+ - A rewrite outside the history (`execute_ephemeral`). Then the undo of an
+   earlier link command would bring back a text that names no file, and the
+   change would be the one model field that the history does not see.
+ 
++**Not exercised:** a project folder on Windows behind a junction or a
++symlink. Windows folds `..` in the text before it follows the link, so
++there a relative link from a canonical folder can differ from the path
++the window joins. The tests cover Linux symlinks.
++
+ **Cost to change later:** small. The law is in one function and one
+ command; a setting for "absolute links" would be a branch in `link_from`.
