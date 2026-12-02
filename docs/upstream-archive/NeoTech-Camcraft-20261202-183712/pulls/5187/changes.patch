@@ -1,0 +1,1603 @@
+From 789f0f249dbd2fc6c09b382b47b340f59e6cc429 Mon Sep 17 00:00:00 2001
+From: tbrasselle <tbrasselle@gmail.com>
+Date: Wed, 2 Dec 2026 00:05:00 -0500
+Subject: [PATCH 1/3] perf(kernel): parallelize the STEP deviation sweep
+
+The machining mesh''s final deviation sweep measured a plan''s faces
+serially; on the #4200 rotor it was 187 s of a ~624 s import. The faces
+are independent: the sweep now runs on a private rayon pool (8 MiB
+worker stacks; the evaluator and its projections recurse) and folds the
+per-face results in face order, keeping the serial maxima and the
+worst-face tie-break. The refinement budget stays the serial global
+cap, one AtomicUsize with a CAS per split. The probe keeps its #4632
+semantics: a shared flag is the serial break condition, and faces in
+flight stop at face()''s periodic checkpoint, so a probe sweep costs a
+batch start, not a sweep.
+
+Rotor.STEP: full sweep 186.8 s -> 29.9 s, import total 623.7 s ->
+447.0 s; the output is bit-identical (87,457,440 samples, largest
+5.976267005647294e-3, worst face 44, 5,830,496 triangles). The total is
+still above the 300 s bound: the two fine plans (~233 s, pinned
+solidcore) remain.
+
+Refs #4200
+---
+ Cargo.lock                                  |   1 +
+ crates/kernel/Cargo.toml                    |   5 +
+ crates/kernel/src/mesh_deviation.rs         | 220 ++++++++++++++++----
+ crates/kernel/tests/mesh_deviation_bench.rs |   4 +-
+ docs/decisions/4200-kernel-rayon.md         |  45 ++++
+ 5 files changed, 235 insertions(+), 40 deletions(-)
+ create mode 100644 docs/decisions/4200-kernel-rayon.md
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 5882758f3a..55d05455d2 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -825,6 +825,7 @@ version = "0.28.0"
+ dependencies = [
+  "camcraft-kernel",
+  "flate2",
++ "rayon",
+  "serde_json",
+  "solidcore",
+  "solidcore-convert",
+diff --git a/crates/kernel/Cargo.toml b/crates/kernel/Cargo.toml
+index 3a197b2dcc..270009c322 100644
+--- a/crates/kernel/Cargo.toml
++++ b/crates/kernel/Cargo.toml
+@@ -24,6 +24,11 @@ tracing = { workspace = true }
+ # The Solidcraft reader (#1456): deflate for the .sc ZIP container (already
+ # in Cargo.lock through png/tiff), JSON for its manifests.
+ flate2 = "1.1"
++# #4200: the deviation sweep measures a plan's faces in parallel. rayon's
++# ordered collect keeps the sweep's serial fold, and the sweep pool's
++# threads ask for the evaluator's 8 MiB stack (solidcore-tess does the
++# same for its planner).
++rayon = { workspace = true }
+ serde_json = { workspace = true }
+ # The SMLib port (tangency-labs, Apache-2.0, pure Rust, forbid(unsafe_code))
+ # and its STEP reader, at ONE commit of the owner's fork (#916): the STEP
+diff --git a/crates/kernel/src/mesh_deviation.rs b/crates/kernel/src/mesh_deviation.rs
+index dba4e99b24..d64c9ddee5 100644
+--- a/crates/kernel/src/mesh_deviation.rs
++++ b/crates/kernel/src/mesh_deviation.rs
+@@ -7,6 +7,9 @@
+ //! solidcore's public evaluator (`EvalSurface`, `uv::project_with`) and
+ //! [`crate::mesh_bound`]. No HSMWorks material consulted.
+ 
++use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
++
++use rayon::prelude::*;
+ use solidcore::eval::plan::uv;
+ use solidcore::kernel::CancelToken;
+ use solidcore_record::brep;
+@@ -149,44 +152,170 @@ pub fn measure_probe(plan: &TessPlan, record: &brep::Brep, tol_mm: f64, snap_mm:
+ }
+ 
+ fn measure_inner(plan: &TessPlan, record: &brep::Brep, tol_mm: Option<f64>, probe: Option<ProbeStop>, stop: &CancelToken) -> Result<Deviation, Unmeasured> {
+-    let mut out = Deviation::default();
+-    let mut worst = (0.0_f64, None);
+-    let mut budget = MAX_REFINE_SAMPLES;
+-    for f in &plan.faces {
++    // The sweep is parallel over faces (#4200). The refinement budget is
++    // the serial cap, one shared atomic: a split reserves 3 samples from
++    // it. As long as the plan's total refinement demand is under
++    // [`MAX_REFINE_SAMPLES`] - every sweep so far - every reservation the
++    // serial sweep granted is granted here, every refine decision is the
++    // serial one, and the fold below sees the serial per-face values.
++    // Past the cap the parallel sweep starves an arbitrary subset of faces
++    // where the serial one starves the last ones; the judged value stays a
++    // certified upper bound either way (a starved face keeps its parent
++    // triangle's looser bound, never a smaller one). A per-face slice
++    // would not have this property: it shrinks every face's allowance
++    // below what the serial cap grants, loosening bounds on sweeps that
++    // never touch the cap.
++    let budget = AtomicUsize::new(MAX_REFINE_SAMPLES);
++    // The probe's cross-face stop (#4632). A face's own gate trips the
++    // acceptance expression exactly when the serial sweep's cumulative
++    // check does (`gated` is the max of the per-face gates), so the flag
++    // is the serial break condition: faces that have not started skip,
++    // and faces in flight stop at `face`'s periodic checkpoint, as the
++    // serial sweep never starts the faces past its break. A soft-stopped
++    // face's partial bounds are certified, and the caller judges the
++    // exact expression on the partial figure (#4632).
++    let over = AtomicBool::new(false);
++    // The probe flag only rides probe sweeps; a full sweep never reads it.
++    let sweep = Sweep {
++        tol_mm,
++        probe,
++        over: probe.is_some().then_some(&over),
++        budget: &budget,
++        stop,
++    };
++    let one = |f: &FacePlan| -> Result<Option<FaceOut>, Unmeasured> {
+         if stop.is_cancelled() {
+             return Err(Unmeasured::Cancelled);
+         }
+         if f.triangles.is_empty() {
+-            continue;
++            return Ok(None);
++        }
++        if over.load(Ordering::Relaxed) {
++            return Ok(None);
+         }
+         let analytic = record.faces.get(f.face as usize).map(|rf| &rf.surface);
+         let has_analytic = analytic.is_some_and(|s| analytic_distance(s, [0.0; 3]).is_some());
+-        if has_analytic {
+-            out.faces_analytic += 1;
+-        } else {
+-            out.faces_without_analytic += 1;
+-        }
+         let s = f
+             .surface
+             .and_then(|i| plan.surfaces.get(i as usize))
+             .ok_or(Unmeasured::NoSurface { face: f.face })?;
+-        let (p, a, r, g, n, stopped) = face(f, s, analytic.filter(|_| has_analytic), tol_mm, probe, &mut budget, stop)?;
+-        out.parametric = out.parametric.max(p);
+-        out.analytic = out.analytic.max(a);
+-        out.projected = out.projected.max(r);
+-        out.samples = out.samples.saturating_add(n);
+-        out.gated = out.gated.max(g);
+-        if g > worst.0 || worst.1.is_none() {
+-            worst = (g, Some(f.face));
++        let (p, a, r, g, n, stopped) = face(f, s, analytic.filter(|_| has_analytic), &sweep)?;
++        if stopped {
++            over.store(true, Ordering::Relaxed);
+         }
+-        if stopped || probe.is_some_and(|p| p.is_over(out.gated)) {
+-            break;
++        Ok(Some(FaceOut { face: f.face, p, a, r, g, n, analytic: has_analytic }))
++    };
++    let run = || plan.faces.par_iter().map(&one).collect::<Result<Vec<_>, Unmeasured>>();
++    let results = if plan.faces.len() > 1 {
++        match sweep_pool() {
++            Some(pool) => pool.install(run),
++            None => run(),
++        }
++    } else {
++        plan.faces.iter().map(&one).collect::<Result<Vec<_>, Unmeasured>>()
++    };
++    let results = match results {
++        Ok(results) => results,
++        Err(e) => {
++            // The parallel sweep races faces; when it was cancelled, that
++            // is the finding to report, not an error some other face won
++            // the race with.
++            if stop.is_cancelled() {
++                return Err(Unmeasured::Cancelled);
++            }
++            return Err(e);
++        }
++    };
++    // The serial fold, over the faces in plan order (rayon's collect keeps
++    // it): the maxima are associative, and the worst-face tie-break is the
++    // serial one - the first face with the strictly largest gate.
++    let mut out = Deviation::default();
++    let mut worst = (0.0_f64, None);
++    for r in results.into_iter().flatten() {
++        out.parametric = out.parametric.max(r.p);
++        out.analytic = out.analytic.max(r.a);
++        out.projected = out.projected.max(r.r);
++        out.samples = out.samples.saturating_add(r.n);
++        out.gated = out.gated.max(r.g);
++        if r.analytic {
++            out.faces_analytic += 1;
++        } else {
++            out.faces_without_analytic += 1;
++        }
++        if r.g > worst.0 || worst.1.is_none() {
++            worst = (r.g, Some(r.face));
+         }
+     }
+     out.worst_face = worst.1;
+     Ok(out)
+ }
+ 
++/// One measured face's contribution to [`measure_inner`]'s fold.
++struct FaceOut {
++    face: u32,
++    p: f64,
++    a: f64,
++    r: f64,
++    g: f64,
++    n: usize,
++    analytic: bool,
++}
++
++/// The sweep's worker pool. The kernel's evaluator and its projections
++/// recurse (this file's `face` and `subtri_bound`), and a native main
++/// thread's stack is 8 MiB where Rust starts other threads with 2 MiB;
++/// solidcore-tess asks its planner pool for the same. `None` when the pool
++/// cannot start: the sweep then runs on the calling thread, as it did
++/// serially.
++fn sweep_pool() -> Option<&'static rayon::ThreadPool> {
++    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
++    POOL.get_or_init(|| {
++        rayon::ThreadPoolBuilder::new()
++            .thread_name(|i| format!("camcraft-kernel-sweep-{i}"))
++            .stack_size(8 << 20)
++            .build()
++            .ok()
++    })
++    .as_ref()
++}
++
++/// The sweep's shared state: the tolerance, the probe's stop rule, the
++/// probe's cross-face flag, the refinement budget and the caller's time
++/// bound. All shared refs, so a face runs on any sweep-pool thread.
++struct Sweep<'a> {
++    tol_mm: Option<f64>,
++    probe: Option<ProbeStop>,
++    over: Option<&'a AtomicBool>,
++    budget: &'a AtomicUsize,
++    stop: &'a CancelToken,
++}
++
++impl Sweep<'_> {
++    /// Reserves 3 budget units for one split. `false` when the budget is
++    /// spent: the caller keeps its triangle's unrefined bound.
++    fn take_budget(&self) -> bool {
++        let budget = self.budget;
++        let mut cur = budget.load(Ordering::Relaxed);
++        loop {
++            if cur < 3 {
++                return false;
++            }
++            match budget.compare_exchange_weak(cur, cur - 3, Ordering::Relaxed, Ordering::Relaxed) {
++                Ok(_) => return true,
++                Err(c) => cur = c,
++            }
++        }
++    }
++
++    /// The probe's cross-face flag, read at `face`'s periodic checkpoint:
++    /// `true` when a face's gate tripped the acceptance expression and
++    /// faces in flight may stop early. A full sweep has no flag and never
++    /// soft-stops.
++    fn soft_stopped(&self) -> bool {
++        self.over.is_some_and(|o| o.load(Ordering::Relaxed))
++    }
++}
++
+ enum FaceBoundCtx<'a> {
+     Analytic {
+         surf: &'a brep::Surface,
+@@ -275,23 +404,22 @@ fn subtri_bound(
+     ctx: &FaceBoundCtx<'_>,
+     mut tri: [SamplePt; 3],
+     depth: u8,
+-    tol_mm: Option<f64>,
+     running_gate: &mut f64,
+-    (n, budget): (&mut usize, &mut usize),
+-    stop: &CancelToken,
++    n: &mut usize,
++    sweep: &Sweep<'_>,
+ ) -> Result<f64, Unmeasured> {
+     let (mut bound, mut eps, can_refine, mut dmax) = tri_metrics(ctx, tri)?;
+     if bound > *running_gate && tri.iter().any(|v| !v.exact) {
+         ensure_projected(ctx, &mut tri)?;
+         (bound, eps, _, dmax) = tri_metrics(ctx, tri)?;
+     }
+-    let cap = if tol_mm.is_some() { MAX_ADAPTIVE_DEPTH } else { MAX_REFINE_DEPTH };
++    let cap = if sweep.tol_mm.is_some() { MAX_ADAPTIVE_DEPTH } else { MAX_REFINE_DEPTH };
+     let refine = bound.is_finite()
+         && depth < cap
+-        && *budget >= 3
++        && sweep.budget.load(Ordering::Relaxed) >= 3
+         && can_refine
+         && bound > *running_gate
+-        && match tol_mm {
++        && match sweep.tol_mm {
+             Some(tol) => dmax <= tol && bound > tol,
+             None => eps > (0.15 * (*running_gate).max(dmax)).max(1e-4),
+         };
+@@ -299,14 +427,19 @@ fn subtri_bound(
+         *running_gate = running_gate.max(bound);
+         return Ok(bound);
+     }
+-    if stop.is_cancelled() {
++    if sweep.stop.is_cancelled() {
+         return Err(Unmeasured::Cancelled);
+     }
+-    *budget -= 3;
++    // Lost the reservation race at an exhausted budget: the triangle keeps
++    // its unrefined bound, as a serial sweep past the cap keeps it.
++    if !sweep.take_budget() {
++        *running_gate = running_gate.max(bound);
++        return Ok(bound);
++    }
+     let (m01, m12, m20) = (eval_mid(ctx, tri[0], tri[1], n)?, eval_mid(ctx, tri[1], tri[2], n)?, eval_mid(ctx, tri[2], tri[0], n)?);
+     let mut worst = 0.0_f64;
+     for ch in [[tri[0], m01, m20], [tri[1], m12, m01], [tri[2], m20, m12], [m01, m12, m20]] {
+-        worst = worst.max(subtri_bound(ctx, ch, depth + 1, tol_mm, running_gate, (&mut *n, &mut *budget), stop)?);
++        worst = worst.max(subtri_bound(ctx, ch, depth + 1, running_gate, n, sweep)?);
+     }
+     Ok(worst)
+ }
+@@ -315,10 +448,7 @@ fn face(
+     f: &FacePlan,
+     s: &EvalSurface,
+     analytic: Option<&brep::Surface>,
+-    tol_mm: Option<f64>,
+-    probe: Option<ProbeStop>,
+-    budget: &mut usize,
+-    stop: &CancelToken,
++    sweep: &Sweep<'_>,
+ ) -> Result<(f64, f64, f64, f64, usize, bool), Unmeasured> {
+     let (dom, starts) = (uv::domain(s), uv::Starts::default());
+     let mut nodes: Vec<(P3, [f64; 2], f64)> = Vec::with_capacity(f.uv.len());
+@@ -355,8 +485,22 @@ fn face(
+     let exact_analytic = analytic.is_some_and(analytic_is_exact);
+     let zero_pt = SamplePt { p: [0.0; 3], q: [0.0; 2], d: 0.0, exact: true };
+     for (ti, t) in f.triangles.iter().enumerate() {
+-        if ti & 0xff == 0 && stop.is_cancelled() {
+-            return Err(Unmeasured::Cancelled);
++        // The periodic checkpoint: the caller's time bound stays a hard
++        // stop, and on a probe sweep the probe flag is a soft one - a face
++        // that started before another face tripped the acceptance
++        // expression stops here, within 256 triangles, so the parallel
++        // probe's in-flight work is bounded by the checkpoint and not by
++        // the face's whole length. A soft-stopped face's partial bounds
++        // are certified (every completed sample is), and the caller judges
++        // the exact expression on the partial figure (#4632).
++        if ti & 0xff == 0 {
++            if sweep.stop.is_cancelled() {
++                return Err(Unmeasured::Cancelled);
++            }
++            if sweep.soft_stopped() {
++                stopped = true;
++                break;
++            }
+         }
+         let get = |i: u32| Some((*nodes.get(i as usize)?, *f.uv.get(i as usize)?));
+         let (Some(c0), Some(c1), Some(c2)) = (get(t[0]), get(t[1]), get(t[2])) else {
+@@ -406,14 +550,14 @@ fn face(
+                 .ok_or(Unmeasured::NoPoint { face: f.face, uv: [0.0; 2] })?;
+             am = am.max(b);
+             running_gate = running_gate.max(b);
+-            if probe.is_some_and(|p| p.is_over(running_gate)) {
++            if sweep.probe.is_some_and(|p| p.is_over(running_gate)) {
+                 stopped = true;
+                 break;
+             }
+             continue;
+         }
+         let mut acc = |tri| -> Result<(), Unmeasured> {
+-            let b = subtri_bound(&ctx, tri, 0, tol_mm, &mut running_gate, (&mut n, &mut *budget), stop)?;
++            let b = subtri_bound(&ctx, tri, 0, &mut running_gate, &mut n, sweep)?;
+             if analytic.is_some() { am = am.max(b); } else { rm = rm.max(b); }
+             Ok(())
+         };
+@@ -425,7 +569,7 @@ fn face(
+                 }
+             }
+         }
+-        if probe.is_some_and(|p| p.is_over(running_gate)) {
++        if sweep.probe.is_some_and(|p| p.is_over(running_gate)) {
+             stopped = true;
+             break;
+         }
+diff --git a/crates/kernel/tests/mesh_deviation_bench.rs b/crates/kernel/tests/mesh_deviation_bench.rs
+index ba9d3ed505..3c6f7a58de 100644
+--- a/crates/kernel/tests/mesh_deviation_bench.rs
++++ b/crates/kernel/tests/mesh_deviation_bench.rs
+@@ -215,8 +215,8 @@ fn rotor_step_profile_bench() {
+                 Ok(m) => {
+                     let d = &m.report.deviation;
+                     println!(
+-                        "rotor: solid #{} @ {tol} mm: tris={} judged={:.2e} parametric={:.2e} analytic={:.2e} ({t0:.1?})",
+-                        s.item, m.triangles.len(), d.gated, d.parametric, d.analytic
++                        "rotor: solid #{} @ {tol} mm: tris={} judged={:.2e} parametric={:.2e} analytic={:.2e} samples={} worst_face={:?} ({t0:.1?})",
++                        s.item, m.triangles.len(), d.gated, d.parametric, d.analytic, d.samples, d.worst_face
+                     );
+                 }
+                 Err(e) => println!("rotor: solid #{} @ {tol} mm: refused after {t0:.1?}: {e}", s.item),
+diff --git a/docs/decisions/4200-kernel-rayon.md b/docs/decisions/4200-kernel-rayon.md
+new file mode 100644
+index 0000000000..af57c487c2
+--- /dev/null
++++ b/docs/decisions/4200-kernel-rayon.md
+@@ -0,0 +1,45 @@
++## #4200 - rayon in the kernel, for the deviation sweep
++
++**What was decided.** `crates/kernel` takes `rayon = { workspace = true }`
++(external crate, already in `Cargo.lock` through `camcraft-app` and
++`solidcore-tess`). The STEP machining-mesh deviation sweep
++(`camcraft_kernel::mesh_deviation::measure_inner`) measures a plan's faces
++on a private rayon pool with 8 MiB worker stacks
++(`camcraft-kernel-sweep-*`), one thread per available core. Imported items:
++`rayon::prelude::*` (`IntoParallelRefIterator`, `ParallelIterator` for
++`map`/`collect`), `rayon::ThreadPool`, `rayon::ThreadPoolBuilder`,
++`rayon::current_thread_index` is not used (kept out). The sweep keeps its
++serial fold: rayon's collect returns the per-face results in face order,
++and the maxima and the worst-face tie-break are folded serially, exactly as
++before.
++
++**Why.** The rotor import's last serial hot spot is the final full
++deviation sweep (~117 s of ~423 s, #4200). Faces are independent: each
++carries its own running gate, sample count and local state, and the only
++shared state is the refinement budget, which becomes one `AtomicUsize`
++with the serial global cap. As long as a plan's total refinement demand is
++under `MAX_REFINE_SAMPLES`, every reservation the serial sweep granted is
++granted here, every refine decision is the serial one, and the sweep
++output is identical; the rotor sweep is measured under the cap. A private
++pool with 8 MiB stacks mirrors `solidcore-tess`: the evaluator and its
++projections recurse, and Rust starts non-main threads with 2 MiB.
++
++**Considered and dropped.**
++- A per-face budget slice (`MAX_REFINE_SAMPLES` / thread count): it
++  shrinks every face's allowance below what the serial cap grants, which
++  loosens bounds on sweeps that never touch the cap - the judged figure
++  could rise and flip a verdict to refusal. Dropped for that.
++- Parallelising inside a face: the per-face running gate makes the
++  refinement adaptive in triangle order; splitting it changes decisions
++  with no extra parallelism to gain (faces are the unit with real work).
++- Reusing solidcore-tess's pool: its `par` module is private to that
++  crate.
++
++**What it costs to change later.** Any change to the budget's meaning
++(spread, split, or a per-face cap) must re-check the "verdict identical"
++property: more refinement samples always give a tighter (never smaller)
++bound, so any scheme that can take samples away from a face serial would
++have given them can only loosen - never tighten past the truth - but it
++can change a pass to a refusal. The pinned rotor reading in
++`tests/mesh_deviation_bench.rs::rotor_step_profile_bench` guards the
++identity in practice.
+
+From 1ddf35e1ade9a31358096e23f588b26b5d9fdbf9 Mon Sep 17 00:00:00 2001
+From: tbrasselle <tbrasselle@gmail.com>
+Date: Wed, 2 Dec 2026 00:28:03 -0500
+Subject: [PATCH 2/3] fix(kernel): the sweep fallback runs serially on the
+ calling thread
+
+When the private sweep pool cannot start, the sweep now runs on the
+calling thread, serially, as before the pool - never on rayon's global
+pool, whose threads carry the default 2 MiB stack the recursing
+evaluator can overflow, and whose panic path a user could reach.
+
+Also, from the review: Sweep, FaceOut and sweep_pool move to
+mesh_sweep.rs (with the per-face worker, face, subtri_bound and their
+helpers) so both files keep the 400-line law; the parallel collect now
+walks plan order, so an error is the first face that has one and the
+serial sweep would have reached, and a probe sweep prefers the partial
+figure once the stop flag is set; a multi-face in-tree pin records
+samples, gated and worst_face and checks the parallel verdict against
+the serial face-by-face fold.
+
+Refs #4200
+---
+ crates/kernel/src/lib.rs                     |   1 +
+ crates/kernel/src/mesh_deviation.rs          | 418 +++----------------
+ crates/kernel/src/mesh_sweep.rs              | 363 ++++++++++++++++
+ crates/kernel/tests/machining_mesh_bounds.rs |  55 +++
+ 4 files changed, 472 insertions(+), 365 deletions(-)
+ create mode 100644 crates/kernel/src/mesh_sweep.rs
+
+diff --git a/crates/kernel/src/lib.rs b/crates/kernel/src/lib.rs
+index fde232186b..cc02115766 100644
+--- a/crates/kernel/src/lib.rs
++++ b/crates/kernel/src/lib.rs
+@@ -41,6 +41,7 @@ mod mesh_distance;
+ mod mesh_pole;
+ pub mod mesh_redivide;
+ mod mesh_redivide_fill;
++mod mesh_sweep;
+ pub mod mesh_weld;
+ mod solidcore_blend;
+ pub mod solidcore_impl;
+diff --git a/crates/kernel/src/mesh_deviation.rs b/crates/kernel/src/mesh_deviation.rs
+index d64c9ddee5..b767e36482 100644
+--- a/crates/kernel/src/mesh_deviation.rs
++++ b/crates/kernel/src/mesh_deviation.rs
+@@ -10,14 +10,12 @@
+ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+ 
+ use rayon::prelude::*;
+-use solidcore::eval::plan::uv;
+ use solidcore::kernel::CancelToken;
+ use solidcore_record::brep;
+-use solidcore_tess::{EvalSurface, FacePlan, TessPlan};
++use solidcore_tess::{FacePlan, TessPlan};
+ 
+-use crate::P3;
+ pub use crate::mesh_distance::analytic_distance;
+-use crate::mesh_bound::{analytic_is_exact, analytic_tri_bound, norm, parametric_eps, project_sample, sub};
++use crate::mesh_sweep::{FaceOut, Sweep, face, sweep_pool};
+ 
+ /// Divisions per triangle side of the barycentric sampling grid: 4 gives
+ /// 15 points per triangle - the corners, three points on each side
+@@ -26,13 +24,13 @@ pub const SAMPLE_DIVISIONS: usize = 4;
+ 
+ /// Maximum recursive 4-way sub-triangle refinement depth beyond `N = 4`
+ /// for [`measure`] (`N = 4 -> 8 -> 16 -> 32`).
+-const MAX_REFINE_DEPTH: u8 = 3;
++pub(crate) const MAX_REFINE_DEPTH: u8 = 3;
+ 
+ /// [`measure_within`] refines a sub-triangle until its bound is inside the
+ /// tolerance (#917): at most this deep (`N = 4 * 2^12`), and at most
+ /// [`MAX_REFINE_SAMPLES`] new samples for one plan. Past either cap the
+ /// bound found so far is the judged one: never smaller than the truth.
+-const MAX_ADAPTIVE_DEPTH: u8 = 12;
++pub(crate) const MAX_ADAPTIVE_DEPTH: u8 = 12;
+ 
+ /// The most samples [`measure_within`] adds by refinement for one plan.
+ pub const MAX_REFINE_SAMPLES: usize = 1 << 21;
+@@ -89,19 +87,6 @@ pub enum Unmeasured {
+     Cancelled,
+ }
+ 
+-#[derive(Clone, Copy)]
+-struct SamplePt {
+-    p: P3,
+-    q: [f64; 2],
+-    d: f64,
+-    exact: bool,
+-}
+-
+-fn point(s: &EvalSurface, uv_in: [f64; 2]) -> Option<P3> {
+-    let (p, _, _) = s.derivs(uv_in[0], uv_in[1])?;
+-    let p = [p.x, p.y, p.z];
+-    p.iter().all(|c| c.is_finite()).then_some(p)
+-}
+ /// Measures every triangle of `plan` (see [`Deviation`]), adaptively tightening
+ /// between-sample continuous bounds up to `N = 32`.
+ pub fn measure(plan: &TessPlan, record: &brep::Brep, stop: &CancelToken) -> Result<Deviation, Unmeasured> {
+@@ -127,13 +112,13 @@ pub fn probe_is_over(bound: f64, tol: f64, snap: f64) -> bool {
+ 
+ /// The probe's stop data, carried through the sweep.
+ #[derive(Clone, Copy)]
+-struct ProbeStop {
++pub(crate) struct ProbeStop {
+     tol: f64,
+     snap: f64,
+ }
+ 
+ impl ProbeStop {
+-    fn is_over(self, bound: f64) -> bool {
++    pub(crate) fn is_over(self, bound: f64) -> bool {
+         probe_is_over(bound, self.tol, self.snap)
+     }
+ }
+@@ -205,33 +190,63 @@ fn measure_inner(plan: &TessPlan, record: &brep::Brep, tol_mm: Option<f64>, prob
+         }
+         Ok(Some(FaceOut { face: f.face, p, a, r, g, n, analytic: has_analytic }))
+     };
+-    let run = || plan.faces.par_iter().map(&one).collect::<Result<Vec<_>, Unmeasured>>();
++    // The faces' findings, one slot per face in plan order (the parallel
++    // collect keeps plan order).
++    let run = || {
++        plan.faces
++            .par_iter()
++            .map(&one)
++            .collect::<Vec<Result<Option<FaceOut>, Unmeasured>>>()
++    };
++    let serial = || plan.faces.iter().map(&one).collect::<Vec<Result<Option<FaceOut>, Unmeasured>>>();
+     let results = if plan.faces.len() > 1 {
+         match sweep_pool() {
+             Some(pool) => pool.install(run),
+-            None => run(),
++            // No private pool: the sweep runs on the calling thread, as it
++            // did serially. Never rayon's global pool as the fallback: its
++            // threads have the default 2 MiB stack, and the evaluator
++            // recurses (8 MiB, see sweep_pool), so a fallback there can
++            // overflow the stack and abort the process; and a global pool
++            // that cannot start panics.
++            None => serial(),
+         }
+     } else {
+-        plan.faces.iter().map(&one).collect::<Result<Vec<_>, Unmeasured>>()
++        serial()
+     };
+-    let results = match results {
+-        Ok(results) => results,
+-        Err(e) => {
+-            // The parallel sweep races faces; when it was cancelled, that
+-            // is the finding to report, not an error some other face won
+-            // the race with.
+-            if stop.is_cancelled() {
+-                return Err(Unmeasured::Cancelled);
++    // The sweep's findings, walked in plan order as the serial sweep did:
++    // an error is the first face in plan order that has one and that the
++    // serial sweep would have reached, not one the parallel collect
++    // happened to hand back.
++    let mut found: Vec<Option<FaceOut>> = Vec::with_capacity(plan.faces.len());
++    for r in results {
++        match r {
++            Ok(out) => found.push(out),
++            Err(e) => {
++                // The parallel sweep races faces; when it was cancelled,
++                // that is the finding to report, not an error some other
++                // face won the race with.
++                if stop.is_cancelled() {
++                    return Err(Unmeasured::Cancelled);
++                }
++                // On a probe sweep the flag is the serial break: a face
++                // past the trip can lose its own error into the race,
++                // where the serial sweep never started that face. The
++                // partial figure stands, and the caller judges the exact
++                // expression on it (#4632). A full sweep has no flag and
++                // keeps the refusal.
++                if over.load(Ordering::Relaxed) {
++                    break;
++                }
++                return Err(e);
+             }
+-            return Err(e);
+         }
+-    };
+-    // The serial fold, over the faces in plan order (rayon's collect keeps
+-    // it): the maxima are associative, and the worst-face tie-break is the
+-    // serial one - the first face with the strictly largest gate.
++    }
++    // The serial fold, over the faces in plan order: the maxima are
++    // associative, and the worst-face tie-break is the serial one - the
++    // first face with the strictly largest gate.
+     let mut out = Deviation::default();
+     let mut worst = (0.0_f64, None);
+-    for r in results.into_iter().flatten() {
++    for r in found.into_iter().flatten() {
+         out.parametric = out.parametric.max(r.p);
+         out.analytic = out.analytic.max(r.a);
+         out.projected = out.projected.max(r.r);
+@@ -249,330 +264,3 @@ fn measure_inner(plan: &TessPlan, record: &brep::Brep, tol_mm: Option<f64>, prob
+     out.worst_face = worst.1;
+     Ok(out)
+ }
+-
+-/// One measured face's contribution to [`measure_inner`]'s fold.
+-struct FaceOut {
+-    face: u32,
+-    p: f64,
+-    a: f64,
+-    r: f64,
+-    g: f64,
+-    n: usize,
+-    analytic: bool,
+-}
+-
+-/// The sweep's worker pool. The kernel's evaluator and its projections
+-/// recurse (this file's `face` and `subtri_bound`), and a native main
+-/// thread's stack is 8 MiB where Rust starts other threads with 2 MiB;
+-/// solidcore-tess asks its planner pool for the same. `None` when the pool
+-/// cannot start: the sweep then runs on the calling thread, as it did
+-/// serially.
+-fn sweep_pool() -> Option<&'static rayon::ThreadPool> {
+-    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+-    POOL.get_or_init(|| {
+-        rayon::ThreadPoolBuilder::new()
+-            .thread_name(|i| format!("camcraft-kernel-sweep-{i}"))
+-            .stack_size(8 << 20)
+-            .build()
+-            .ok()
+-    })
+-    .as_ref()
+-}
+-
+-/// The sweep's shared state: the tolerance, the probe's stop rule, the
+-/// probe's cross-face flag, the refinement budget and the caller's time
+-/// bound. All shared refs, so a face runs on any sweep-pool thread.
+-struct Sweep<'a> {
+-    tol_mm: Option<f64>,
+-    probe: Option<ProbeStop>,
+-    over: Option<&'a AtomicBool>,
+-    budget: &'a AtomicUsize,
+-    stop: &'a CancelToken,
+-}
+-
+-impl Sweep<'_> {
+-    /// Reserves 3 budget units for one split. `false` when the budget is
+-    /// spent: the caller keeps its triangle's unrefined bound.
+-    fn take_budget(&self) -> bool {
+-        let budget = self.budget;
+-        let mut cur = budget.load(Ordering::Relaxed);
+-        loop {
+-            if cur < 3 {
+-                return false;
+-            }
+-            match budget.compare_exchange_weak(cur, cur - 3, Ordering::Relaxed, Ordering::Relaxed) {
+-                Ok(_) => return true,
+-                Err(c) => cur = c,
+-            }
+-        }
+-    }
+-
+-    /// The probe's cross-face flag, read at `face`'s periodic checkpoint:
+-    /// `true` when a face's gate tripped the acceptance expression and
+-    /// faces in flight may stop early. A full sweep has no flag and never
+-    /// soft-stops.
+-    fn soft_stopped(&self) -> bool {
+-        self.over.is_some_and(|o| o.load(Ordering::Relaxed))
+-    }
+-}
+-
+-enum FaceBoundCtx<'a> {
+-    Analytic {
+-        surf: &'a brep::Surface,
+-        face: u32,
+-    },
+-    Parametric {
+-        s: &'a EvalSurface,
+-        dom: &'a uv::Domain,
+-        starts: &'a uv::Starts,
+-        face: u32,
+-    },
+-}
+-
+-fn eval_mid(
+-    ctx: &FaceBoundCtx<'_>,
+-    a: SamplePt,
+-    b: SamplePt,
+-    n: &mut usize,
+-) -> Result<SamplePt, Unmeasured> {
+-    let p = [0, 1, 2].map(|k| 0.5 * (a.p[k] + b.p[k]));
+-    *n = n.saturating_add(1);
+-    match ctx {
+-        FaceBoundCtx::Analytic { surf, face } => {
+-            let d = analytic_distance(surf, p).ok_or(Unmeasured::NoPoint { face: *face, uv: [0.0; 2] })?;
+-            Ok(SamplePt { p, q: [0.0; 2], d, exact: true })
+-        }
+-        FaceBoundCtx::Parametric { s, dom, starts, face } => {
+-            let hint = [0, 1].map(|k| 0.5 * (a.q[k] + b.q[k]));
+-            let (q, d) = project_sample(s, dom, starts, p, Some(hint))
+-                .ok_or(Unmeasured::NoPoint { face: *face, uv: hint })?;
+-            Ok(SamplePt { p, q, d, exact: true })
+-        }
+-    }
+-}
+-
+-fn ensure_projected(ctx: &FaceBoundCtx<'_>, tri: &mut [SamplePt; 3]) -> Result<(), Unmeasured> {
+-    let FaceBoundCtx::Parametric { s, dom, starts, face } = ctx else {
+-        return Ok(());
+-    };
+-    let q0 = tri[0].q;
+-    for (idx, pt) in tri.iter_mut().enumerate() {
+-        if !pt.exact {
+-            let (mut pq, pd) = project_sample(s, dom, starts, pt.p, Some(pt.q))
+-                .ok_or(Unmeasured::NoPoint { face: *face, uv: pt.q })?;
+-            if idx > 0 {
+-                pq = [uv::unwrap(pq[0], q0[0], dom.period[0]), uv::unwrap(pq[1], q0[1], dom.period[1])];
+-            }
+-            pt.q = pq;
+-            pt.d = pd;
+-            pt.exact = true;
+-        }
+-    }
+-    Ok(())
+-}
+-
+-fn tri_metrics(
+-    ctx: &FaceBoundCtx<'_>,
+-    tri: [SamplePt; 3],
+-) -> Result<(f64, f64, bool, f64), Unmeasured> {
+-    let dmax = tri[0].d.max(tri[1].d).max(tri[2].d);
+-    // The distance to a surface is 1-Lipschitz: no point of the triangle is
+-    // farther from a corner than its longest side, so `dmax + side` bounds
+-    // it too. It shrinks with each split where the parametric bound cannot
+-    // (a sliver at a pole spans the whole u range in parameters, #917).
+-    let side = [(0, 1), (1, 2), (2, 0)]
+-        .map(|(a, b)| norm(sub(tri[a].p, tri[b].p)))
+-        .into_iter()
+-        .fold(0.0_f64, f64::max);
+-    match ctx {
+-        FaceBoundCtx::Analytic { surf, face } => {
+-            let b = analytic_tri_bound(surf, tri.map(|v| v.p), tri.map(|v| v.d))
+-                .ok_or(Unmeasured::NoPoint { face: *face, uv: tri[0].q })?
+-                .min(dmax + side);
+-            Ok((b, (b - dmax).max(0.0), !analytic_is_exact(surf), dmax))
+-        }
+-        FaceBoundCtx::Parametric { s, dom, face, .. } => {
+-            let eps = parametric_eps(s, dom, tri.map(|v| v.q))
+-                .ok_or(Unmeasured::NoPoint { face: *face, uv: tri[0].q })?
+-                .min(side);
+-            Ok((dmax + eps, eps, true, dmax))
+-        }
+-    }
+-}
+-
+-fn subtri_bound(
+-    ctx: &FaceBoundCtx<'_>,
+-    mut tri: [SamplePt; 3],
+-    depth: u8,
+-    running_gate: &mut f64,
+-    n: &mut usize,
+-    sweep: &Sweep<'_>,
+-) -> Result<f64, Unmeasured> {
+-    let (mut bound, mut eps, can_refine, mut dmax) = tri_metrics(ctx, tri)?;
+-    if bound > *running_gate && tri.iter().any(|v| !v.exact) {
+-        ensure_projected(ctx, &mut tri)?;
+-        (bound, eps, _, dmax) = tri_metrics(ctx, tri)?;
+-    }
+-    let cap = if sweep.tol_mm.is_some() { MAX_ADAPTIVE_DEPTH } else { MAX_REFINE_DEPTH };
+-    let refine = bound.is_finite()
+-        && depth < cap
+-        && sweep.budget.load(Ordering::Relaxed) >= 3
+-        && can_refine
+-        && bound > *running_gate
+-        && match sweep.tol_mm {
+-            Some(tol) => dmax <= tol && bound > tol,
+-            None => eps > (0.15 * (*running_gate).max(dmax)).max(1e-4),
+-        };
+-    if !refine {
+-        *running_gate = running_gate.max(bound);
+-        return Ok(bound);
+-    }
+-    if sweep.stop.is_cancelled() {
+-        return Err(Unmeasured::Cancelled);
+-    }
+-    // Lost the reservation race at an exhausted budget: the triangle keeps
+-    // its unrefined bound, as a serial sweep past the cap keeps it.
+-    if !sweep.take_budget() {
+-        *running_gate = running_gate.max(bound);
+-        return Ok(bound);
+-    }
+-    let (m01, m12, m20) = (eval_mid(ctx, tri[0], tri[1], n)?, eval_mid(ctx, tri[1], tri[2], n)?, eval_mid(ctx, tri[2], tri[0], n)?);
+-    let mut worst = 0.0_f64;
+-    for ch in [[tri[0], m01, m20], [tri[1], m12, m01], [tri[2], m20, m12], [m01, m12, m20]] {
+-        worst = worst.max(subtri_bound(ctx, ch, depth + 1, running_gate, n, sweep)?);
+-    }
+-    Ok(worst)
+-}
+-
+-fn face(
+-    f: &FacePlan,
+-    s: &EvalSurface,
+-    analytic: Option<&brep::Surface>,
+-    sweep: &Sweep<'_>,
+-) -> Result<(f64, f64, f64, f64, usize, bool), Unmeasured> {
+-    let (dom, starts) = (uv::domain(s), uv::Starts::default());
+-    let mut nodes: Vec<(P3, [f64; 2], f64)> = Vec::with_capacity(f.uv.len());
+-    for (k, uv_raw) in f.uv.iter().enumerate() {
+-        let node = match (f.fixed.get(k), analytic) {
+-            (Some(q), Some(a)) => {
+-                let p = [q.x, q.y, q.z];
+-                let d = analytic_distance(a, p).ok_or(Unmeasured::NoPoint { face: f.face, uv: *uv_raw })?;
+-                (p, *uv_raw, d)
+-            }
+-            (Some(q), None) => {
+-                let p = [q.x, q.y, q.z];
+-                let (pq, pd) = project_sample(s, &dom, &starts, p, Some(*uv_raw))
+-                    .ok_or(Unmeasured::NoPoint { face: f.face, uv: *uv_raw })?;
+-                (p, pq, pd)
+-            }
+-            (None, _) => {
+-                let p = point(s, *uv_raw).ok_or(Unmeasured::NoPoint { face: f.face, uv: *uv_raw })?;
+-                let d = match analytic {
+-                    Some(a) => analytic_distance(a, p).ok_or(Unmeasured::NoPoint { face: f.face, uv: *uv_raw })?,
+-                    None => 0.0,
+-                };
+-                (p, *uv_raw, d)
+-            }
+-        };
+-        nodes.push(node);
+-    }
+-    let ctx = match analytic {
+-        Some(a) => FaceBoundCtx::Analytic { surf: a, face: f.face },
+-        None => FaceBoundCtx::Parametric { s, dom: &dom, starts: &starts, face: f.face },
+-    };
+-    let (mut pm, mut am, mut rm, mut n, mut running_gate) = (0.0_f64, 0.0_f64, 0.0_f64, 0usize, 0.0_f64);
+-    let mut stopped = false;
+-    let exact_analytic = analytic.is_some_and(analytic_is_exact);
+-    let zero_pt = SamplePt { p: [0.0; 3], q: [0.0; 2], d: 0.0, exact: true };
+-    for (ti, t) in f.triangles.iter().enumerate() {
+-        // The periodic checkpoint: the caller's time bound stays a hard
+-        // stop, and on a probe sweep the probe flag is a soft one - a face
+-        // that started before another face tripped the acceptance
+-        // expression stops here, within 256 triangles, so the parallel
+-        // probe's in-flight work is bounded by the checkpoint and not by
+-        // the face's whole length. A soft-stopped face's partial bounds
+-        // are certified (every completed sample is), and the caller judges
+-        // the exact expression on the partial figure (#4632).
+-        if ti & 0xff == 0 {
+-            if sweep.stop.is_cancelled() {
+-                return Err(Unmeasured::Cancelled);
+-            }
+-            if sweep.soft_stopped() {
+-                stopped = true;
+-                break;
+-            }
+-        }
+-        let get = |i: u32| Some((*nodes.get(i as usize)?, *f.uv.get(i as usize)?));
+-        let (Some(c0), Some(c1), Some(c2)) = (get(t[0]), get(t[1]), get(t[2])) else {
+-            return Err(Unmeasured::BadIndex { face: f.face });
+-        };
+-        let q0 = c0.0.1;
+-        let q1 = [uv::unwrap(c1.0.1[0], q0[0], dom.period[0]), uv::unwrap(c1.0.1[1], q0[1], dom.period[1])];
+-        let q2 = [uv::unwrap(c2.0.1[0], q0[0], dom.period[0]), uv::unwrap(c2.0.1[1], q0[1], dom.period[1])];
+-        // A corner at a pole takes its free parameter from the others
+-        // (#3034), so no hint inside the triangle crosses the surface.
+-        let settled = if analytic.is_none() { crate::mesh_pole::settle(s, dom.period, [q0, q1, q2]) } else { None };
+-        let ([q0, q1, q2], same_uv) = match settled {
+-            Some(q) => (q, false),
+-            None => ([q0, q1, q2], q0 == c0.1 && q1 == c1.1 && q2 == c2.1),
+-        };
+-        let mut grid = [[zero_pt; 5]; 5];
+-        for (i, row) in grid.iter_mut().enumerate().take(SAMPLE_DIVISIONS + 1) {
+-            for (j, cell) in row.iter_mut().enumerate().take(SAMPLE_DIVISIONS - i + 1) {
+-                let b = [i as f64 / 4.0, j as f64 / 4.0, (4 - i - j) as f64 / 4.0];
+-                let mix = |x: [f64; 3]| b[0] * x[0] + b[1] * x[1] + b[2] * x[2];
+-                let tp = [0, 1, 2].map(|k| mix([c0.0.0[k], c1.0.0[k], c2.0.0[k]]));
+-                let uv_raw = [0, 1].map(|k| mix([c0.1[k], c1.1[k], c2.1[k]]));
+-                let sp = point(s, uv_raw).ok_or(Unmeasured::NoPoint { face: f.face, uv: uv_raw })?;
+-                let d_par = norm(sub(sp, tp));
+-                pm = pm.max(d_par);
+-                *cell = match (analytic, (i, j)) {
+-                    (Some(a), _) => {
+-                        let d = analytic_distance(a, tp).ok_or(Unmeasured::NoPoint { face: f.face, uv: uv_raw })?;
+-                        am = am.max(d);
+-                        SamplePt { p: tp, q: [0.0; 2], d, exact: true }
+-                    }
+-                    (None, (4, 0)) => SamplePt { p: tp, q: q0, d: c0.0.2, exact: true },
+-                    (None, (0, 4)) => SamplePt { p: tp, q: q1, d: c1.0.2, exact: true },
+-                    (None, (0, 0)) => SamplePt { p: tp, q: q2, d: c2.0.2, exact: true },
+-                    (None, _) => {
+-                        let hint = [0, 1].map(|k| b[0] * q0[k] + b[1] * q1[k] + b[2] * q2[k]);
+-                        let d_hint = if same_uv { d_par } else { norm(sub(point(s, hint).ok_or(Unmeasured::NoPoint { face: f.face, uv: hint })?, tp)) };
+-                        SamplePt { p: tp, q: hint, d: d_hint, exact: d_hint == 0.0 }
+-                    }
+-                };
+-                n = n.saturating_add(1);
+-            }
+-        }
+-        if exact_analytic && let Some(a) = analytic {
+-            let cs = [grid[4][0], grid[0][4], grid[0][0]];
+-            let b = analytic_tri_bound(a, cs.map(|v| v.p), cs.map(|v| v.d))
+-                .ok_or(Unmeasured::NoPoint { face: f.face, uv: [0.0; 2] })?;
+-            am = am.max(b);
+-            running_gate = running_gate.max(b);
+-            if sweep.probe.is_some_and(|p| p.is_over(running_gate)) {
+-                stopped = true;
+-                break;
+-            }
+-            continue;
+-        }
+-        let mut acc = |tri| -> Result<(), Unmeasured> {
+-            let b = subtri_bound(&ctx, tri, 0, &mut running_gate, &mut n, sweep)?;
+-            if analytic.is_some() { am = am.max(b); } else { rm = rm.max(b); }
+-            Ok(())
+-        };
+-        for i in 0..SAMPLE_DIVISIONS {
+-            for j in 0..(SAMPLE_DIVISIONS - i) {
+-                acc([grid[i][j], grid[i + 1][j], grid[i][j + 1]])?;
+-                if i + j + 2 <= SAMPLE_DIVISIONS {
+-                    acc([grid[i + 1][j], grid[i + 1][j + 1], grid[i][j + 1]])?;
+-                }
+-            }
+-        }
+-        if sweep.probe.is_some_and(|p| p.is_over(running_gate)) {
+-            stopped = true;
+-            break;
+-        }
+-    }
+-    Ok((pm, am, rm, if analytic.is_some() { am } else { rm }, n, stopped))
+-}
+diff --git a/crates/kernel/src/mesh_sweep.rs b/crates/kernel/src/mesh_sweep.rs
+new file mode 100644
+index 0000000000..a3f18859a2
+--- /dev/null
++++ b/crates/kernel/src/mesh_sweep.rs
+@@ -0,0 +1,363 @@
++//! The deviation sweep's machinery: the per-face worker, one face's
++//! contribution, the sweep's shared state and the worker pool the sweep
++//! runs on. Split from [`crate::mesh_deviation`] for the 400-line law.
++//! Provenance: our own design; see [`crate::mesh_deviation`].
++
++use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
++
++use solidcore::eval::plan::uv;
++use solidcore::kernel::CancelToken;
++use solidcore_record::brep;
++use solidcore_tess::{EvalSurface, FacePlan};
++
++use crate::P3;
++use crate::mesh_bound::{analytic_is_exact, analytic_tri_bound, norm, parametric_eps, project_sample, sub};
++use crate::mesh_deviation::{MAX_ADAPTIVE_DEPTH, MAX_REFINE_DEPTH, ProbeStop, SAMPLE_DIVISIONS, Unmeasured};
++use crate::mesh_distance::analytic_distance;
++
++#[derive(Clone, Copy)]
++struct SamplePt {
++    p: P3,
++    q: [f64; 2],
++    d: f64,
++    exact: bool,
++}
++
++fn point(s: &EvalSurface, uv_in: [f64; 2]) -> Option<P3> {
++    let (p, _, _) = s.derivs(uv_in[0], uv_in[1])?;
++    let p = [p.x, p.y, p.z];
++    p.iter().all(|c| c.is_finite()).then_some(p)
++}
++
++/// One measured face's contribution to the sweep's fold
++/// ([`crate::mesh_deviation::measure_inner`]).
++pub(crate) struct FaceOut {
++    pub(crate) face: u32,
++    pub(crate) p: f64,
++    pub(crate) a: f64,
++    pub(crate) r: f64,
++    pub(crate) g: f64,
++    pub(crate) n: usize,
++    pub(crate) analytic: bool,
++}
++
++/// The sweep's worker pool. The kernel's evaluator and its projections
++/// recurse (this file's `face` and `subtri_bound`), and a native main
++/// thread's stack is 8 MiB where Rust starts other threads with 2 MiB;
++/// solidcore-tess asks its planner pool for the same. `None` when the pool
++/// cannot start: the caller then runs the sweep on the calling thread,
++/// serially, as it did before the pool. Never rayon's global pool as a
++/// fallback: its threads have the default 2 MiB stack, so the sweep can
++/// overflow one and abort the process, and a global pool that cannot
++/// start panics.
++pub(crate) fn sweep_pool() -> Option<&'static rayon::ThreadPool> {
++    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
++    POOL.get_or_init(|| {
++        rayon::ThreadPoolBuilder::new()
++            .thread_name(|i| format!("camcraft-kernel-sweep-{i}"))
++            .stack_size(8 << 20)
++            .build()
++            .ok()
++    })
++    .as_ref()
++}
++
++/// The sweep's shared state: the tolerance, the probe's stop rule, the
++/// probe's cross-face flag, the refinement budget and the caller's time
++/// bound. All shared refs, so a face runs on any sweep-pool thread.
++pub(crate) struct Sweep<'a> {
++    pub(crate) tol_mm: Option<f64>,
++    pub(crate) probe: Option<ProbeStop>,
++    pub(crate) over: Option<&'a AtomicBool>,
++    pub(crate) budget: &'a AtomicUsize,
++    pub(crate) stop: &'a CancelToken,
++}
++
++impl Sweep<'_> {
++    /// Reserves 3 budget units for one split. `false` when the budget is
++    /// spent: the caller keeps its triangle's unrefined bound.
++    pub(crate) fn take_budget(&self) -> bool {
++        let budget = self.budget;
++        let mut cur = budget.load(Ordering::Relaxed);
++        loop {
++            if cur < 3 {
++                return false;
++            }
++            match budget.compare_exchange_weak(cur, cur - 3, Ordering::Relaxed, Ordering::Relaxed) {
++                Ok(_) => return true,
++                Err(c) => cur = c,
++            }
++        }
++    }
++
++    /// The probe's cross-face flag, read at `face`'s periodic checkpoint:
++    /// `true` when a face's gate tripped the acceptance expression and
++    /// faces in flight may stop early. A full sweep has no flag and never
++    /// soft-stops.
++    pub(crate) fn soft_stopped(&self) -> bool {
++        self.over.is_some_and(|o| o.load(Ordering::Relaxed))
++    }
++}
++
++enum FaceBoundCtx<'a> {
++    Analytic {
++        surf: &'a brep::Surface,
++        face: u32,
++    },
++    Parametric {
++        s: &'a EvalSurface,
++        dom: &'a uv::Domain,
++        starts: &'a uv::Starts,
++        face: u32,
++    },
++}
++
++fn eval_mid(
++    ctx: &FaceBoundCtx<'_>,
++    a: SamplePt,
++    b: SamplePt,
++    n: &mut usize,
++) -> Result<SamplePt, Unmeasured> {
++    let p = [0, 1, 2].map(|k| 0.5 * (a.p[k] + b.p[k]));
++    *n = n.saturating_add(1);
++    match ctx {
++        FaceBoundCtx::Analytic { surf, face } => {
++            let d = analytic_distance(surf, p).ok_or(Unmeasured::NoPoint { face: *face, uv: [0.0; 2] })?;
++            Ok(SamplePt { p, q: [0.0; 2], d, exact: true })
++        }
++        FaceBoundCtx::Parametric { s, dom, starts, face } => {
++            let hint = [0, 1].map(|k| 0.5 * (a.q[k] + b.q[k]));
++            let (q, d) = project_sample(s, dom, starts, p, Some(hint))
++                .ok_or(Unmeasured::NoPoint { face: *face, uv: hint })?;
++            Ok(SamplePt { p, q, d, exact: true })
++        }
++    }
++}
++
++fn ensure_projected(ctx: &FaceBoundCtx<'_>, tri: &mut [SamplePt; 3]) -> Result<(), Unmeasured> {
++    let FaceBoundCtx::Parametric { s, dom, starts, face } = ctx else {
++        return Ok(());
++    };
++    let q0 = tri[0].q;
++    for (idx, pt) in tri.iter_mut().enumerate() {
++        if !pt.exact {
++            let (mut pq, pd) = project_sample(s, dom, starts, pt.p, Some(pt.q))
++                .ok_or(Unmeasured::NoPoint { face: *face, uv: pt.q })?;
++            if idx > 0 {
++                pq = [uv::unwrap(pq[0], q0[0], dom.period[0]), uv::unwrap(pq[1], q0[1], dom.period[1])];
++            }
++            pt.q = pq;
++            pt.d = pd;
++            pt.exact = true;
++        }
++    }
++    Ok(())
++}
++
++fn tri_metrics(
++    ctx: &FaceBoundCtx<'_>,
++    tri: [SamplePt; 3],
++) -> Result<(f64, f64, bool, f64), Unmeasured> {
++    let dmax = tri[0].d.max(tri[1].d).max(tri[2].d);
++    // The distance to a surface is 1-Lipschitz: no point of the triangle is
++    // farther from a corner than its longest side, so `dmax + side` bounds
++    // it too. It shrinks with each split where the parametric bound cannot
++    // (a sliver at a pole spans the whole u range in parameters, #917).
++    let side = [(0, 1), (1, 2), (2, 0)]
++        .map(|(a, b)| norm(sub(tri[a].p, tri[b].p)))
++        .into_iter()
++        .fold(0.0_f64, f64::max);
++    match ctx {
++        FaceBoundCtx::Analytic { surf, face } => {
++            let b = analytic_tri_bound(surf, tri.map(|v| v.p), tri.map(|v| v.d))
++                .ok_or(Unmeasured::NoPoint { face: *face, uv: tri[0].q })?
++                .min(dmax + side);
++            Ok((b, (b - dmax).max(0.0), !analytic_is_exact(surf), dmax))
++        }
++        FaceBoundCtx::Parametric { s, dom, face, .. } => {
++            let eps = parametric_eps(s, dom, tri.map(|v| v.q))
++                .ok_or(Unmeasured::NoPoint { face: *face, uv: tri[0].q })?
++                .min(side);
++            Ok((dmax + eps, eps, true, dmax))
++        }
++    }
++}
++
++fn subtri_bound(
++    ctx: &FaceBoundCtx<'_>,
++    mut tri: [SamplePt; 3],
++    depth: u8,
++    running_gate: &mut f64,
++    n: &mut usize,
++    sweep: &Sweep<'_>,
++) -> Result<f64, Unmeasured> {
++    let (mut bound, mut eps, can_refine, mut dmax) = tri_metrics(ctx, tri)?;
++    if bound > *running_gate && tri.iter().any(|v| !v.exact) {
++        ensure_projected(ctx, &mut tri)?;
++        (bound, eps, _, dmax) = tri_metrics(ctx, tri)?;
++    }
++    let cap = if sweep.tol_mm.is_some() { MAX_ADAPTIVE_DEPTH } else { MAX_REFINE_DEPTH };
++    let refine = bound.is_finite()
++        && depth < cap
++        && sweep.budget.load(Ordering::Relaxed) >= 3
++        && can_refine
++        && bound > *running_gate
++        && match sweep.tol_mm {
++            Some(tol) => dmax <= tol && bound > tol,
++            None => eps > (0.15 * (*running_gate).max(dmax)).max(1e-4),
++        };
++    if !refine {
++        *running_gate = running_gate.max(bound);
++        return Ok(bound);
++    }
++    if sweep.stop.is_cancelled() {
++        return Err(Unmeasured::Cancelled);
++    }
++    // Lost the reservation race at an exhausted budget: the triangle keeps
++    // its unrefined bound, as a serial sweep past the cap keeps it.
++    if !sweep.take_budget() {
++        *running_gate = running_gate.max(bound);
++        return Ok(bound);
++    }
++    let (m01, m12, m20) = (eval_mid(ctx, tri[0], tri[1], n)?, eval_mid(ctx, tri[1], tri[2], n)?, eval_mid(ctx, tri[2], tri[0], n)?);
++    let mut worst = 0.0_f64;
++    for ch in [[tri[0], m01, m20], [tri[1], m12, m01], [tri[2], m20, m12], [m01, m12, m20]] {
++        worst = worst.max(subtri_bound(ctx, ch, depth + 1, running_gate, n, sweep)?);
++    }
++    Ok(worst)
++}
++
++/// Measures one planned face against its surface (see
++/// [`crate::mesh_deviation::measure`]).
++pub(crate) fn face(
++    f: &FacePlan,
++    s: &EvalSurface,
++    analytic: Option<&brep::Surface>,
++    sweep: &Sweep<'_>,
++) -> Result<(f64, f64, f64, f64, usize, bool), Unmeasured> {
++    let (dom, starts) = (uv::domain(s), uv::Starts::default());
++    let mut nodes: Vec<(P3, [f64; 2], f64)> = Vec::with_capacity(f.uv.len());
++    for (k, uv_raw) in f.uv.iter().enumerate() {
++        let node = match (f.fixed.get(k), analytic) {
++            (Some(q), Some(a)) => {
++                let p = [q.x, q.y, q.z];
++                let d = analytic_distance(a, p).ok_or(Unmeasured::NoPoint { face: f.face, uv: *uv_raw })?;
++                (p, *uv_raw, d)
++            }
++            (Some(q), None) => {
++                let p = [q.x, q.y, q.z];
++                let (pq, pd) = project_sample(s, &dom, &starts, p, Some(*uv_raw))
++                    .ok_or(Unmeasured::NoPoint { face: f.face, uv: *uv_raw })?;
++                (p, pq, pd)
++            }
++            (None, _) => {
++                let p = point(s, *uv_raw).ok_or(Unmeasured::NoPoint { face: f.face, uv: *uv_raw })?;
++                let d = match analytic {
++                    Some(a) => analytic_distance(a, p).ok_or(Unmeasured::NoPoint { face: f.face, uv: *uv_raw })?,
++                    None => 0.0,
++                };
++                (p, *uv_raw, d)
++            }
++        };
++        nodes.push(node);
++    }
++    let ctx = match analytic {
++        Some(a) => FaceBoundCtx::Analytic { surf: a, face: f.face },
++        None => FaceBoundCtx::Parametric { s, dom: &dom, starts: &starts, face: f.face },
++    };
++    let (mut pm, mut am, mut rm, mut n, mut running_gate) = (0.0_f64, 0.0_f64, 0.0_f64, 0usize, 0.0_f64);
++    let mut stopped = false;
++    let exact_analytic = analytic.is_some_and(analytic_is_exact);
++    let zero_pt = SamplePt { p: [0.0; 3], q: [0.0; 2], d: 0.0, exact: true };
++    for (ti, t) in f.triangles.iter().enumerate() {
++        // The periodic checkpoint: the caller's time bound stays a hard
++        // stop, and on a probe sweep the probe flag is a soft one - a face
++        // that started before another face tripped the acceptance
++        // expression stops here, within 256 triangles, so the parallel
++        // probe's in-flight work is bounded by the checkpoint and not by
++        // the face's whole length. A soft-stopped face's partial bounds
++        // are certified (every completed sample is), and the caller judges
++        // the exact expression on the partial figure (#4632).
++        if ti & 0xff == 0 {
++            if sweep.stop.is_cancelled() {
++                return Err(Unmeasured::Cancelled);
++            }
++            if sweep.soft_stopped() {
++                stopped = true;
++                break;
++            }
++        }
++        let get = |i: u32| Some((*nodes.get(i as usize)?, *f.uv.get(i as usize)?));
++        let (Some(c0), Some(c1), Some(c2)) = (get(t[0]), get(t[1]), get(t[2])) else {
++            return Err(Unmeasured::BadIndex { face: f.face });
++        };
++        let q0 = c0.0.1;
++        let q1 = [uv::unwrap(c1.0.1[0], q0[0], dom.period[0]), uv::unwrap(c1.0.1[1], q0[1], dom.period[1])];
++        let q2 = [uv::unwrap(c2.0.1[0], q0[0], dom.period[0]), uv::unwrap(c2.0.1[1], q0[1], dom.period[1])];
++        // A corner at a pole takes its free parameter from the others
++        // (#3034), so no hint inside the triangle crosses the surface.
++        let settled = if analytic.is_none() { crate::mesh_pole::settle(s, dom.period, [q0, q1, q2]) } else { None };
++        let ([q0, q1, q2], same_uv) = match settled {
++            Some(q) => (q, false),
++            None => ([q0, q1, q2], q0 == c0.1 && q1 == c1.1 && q2 == c2.1),
++        };
++        let mut grid = [[zero_pt; 5]; 5];
++        for (i, row) in grid.iter_mut().enumerate().take(SAMPLE_DIVISIONS + 1) {
++            for (j, cell) in row.iter_mut().enumerate().take(SAMPLE_DIVISIONS - i + 1) {
++                let b = [i as f64 / 4.0, j as f64 / 4.0, (4 - i - j) as f64 / 4.0];
++                let mix = |x: [f64; 3]| b[0] * x[0] + b[1] * x[1] + b[2] * x[2];
++                let tp = [0, 1, 2].map(|k| mix([c0.0.0[k], c1.0.0[k], c2.0.0[k]]));
++                let uv_raw = [0, 1].map(|k| mix([c0.1[k], c1.1[k], c2.1[k]]));
++                let sp = point(s, uv_raw).ok_or(Unmeasured::NoPoint { face: f.face, uv: uv_raw })?;
++                let d_par = norm(sub(sp, tp));
++                pm = pm.max(d_par);
++                *cell = match (analytic, (i, j)) {
++                    (Some(a), _) => {
++                        let d = analytic_distance(a, tp).ok_or(Unmeasured::NoPoint { face: f.face, uv: uv_raw })?;
++                        am = am.max(d);
++                        SamplePt { p: tp, q: [0.0; 2], d, exact: true }
++                    }
++                    (None, (4, 0)) => SamplePt { p: tp, q: q0, d: c0.0.2, exact: true },
++                    (None, (0, 4)) => SamplePt { p: tp, q: q1, d: c1.0.2, exact: true },
++                    (None, (0, 0)) => SamplePt { p: tp, q: q2, d: c2.0.2, exact: true },
++                    (None, _) => {
++                        let hint = [0, 1].map(|k| b[0] * q0[k] + b[1] * q1[k] + b[2] * q2[k]);
++                        let d_hint = if same_uv { d_par } else { norm(sub(point(s, hint).ok_or(Unmeasured::NoPoint { face: f.face, uv: hint })?, tp)) };
++                        SamplePt { p: tp, q: hint, d: d_hint, exact: d_hint == 0.0 }
++                    }
++                };
++                n = n.saturating_add(1);
++            }
++        }
++        if exact_analytic && let Some(a) = analytic {
++            let cs = [grid[4][0], grid[0][4], grid[0][0]];
++            let b = analytic_tri_bound(a, cs.map(|v| v.p), cs.map(|v| v.d))
++                .ok_or(Unmeasured::NoPoint { face: f.face, uv: [0.0; 2] })?;
++            am = am.max(b);
++            running_gate = running_gate.max(b);
++            if sweep.probe.is_some_and(|p| p.is_over(running_gate)) {
++                stopped = true;
++                break;
++            }
++            continue;
++        }
++        let mut acc = |tri| -> Result<(), Unmeasured> {
++            let b = subtri_bound(&ctx, tri, 0, &mut running_gate, &mut n, sweep)?;
++            if analytic.is_some() { am = am.max(b); } else { rm = rm.max(b); }
++            Ok(())
++        };
++        for i in 0..SAMPLE_DIVISIONS {
++            for j in 0..(SAMPLE_DIVISIONS - i) {
++                acc([grid[i][j], grid[i + 1][j], grid[i][j + 1]])?;
++                if i + j + 2 <= SAMPLE_DIVISIONS {
++                    acc([grid[i + 1][j], grid[i + 1][j + 1], grid[i][j + 1]])?;
++                }
++            }
++        }
++        if sweep.probe.is_some_and(|p| p.is_over(running_gate)) {
++            stopped = true;
++            break;
++        }
++    }
++    Ok((pm, am, rm, if analytic.is_some() { am } else { rm }, n, stopped))
++}
+diff --git a/crates/kernel/tests/machining_mesh_bounds.rs b/crates/kernel/tests/machining_mesh_bounds.rs
+index 2d3b9361f8..eaae8e16b3 100644
+--- a/crates/kernel/tests/machining_mesh_bounds.rs
++++ b/crates/kernel/tests/machining_mesh_bounds.rs
+@@ -21,6 +21,10 @@ use solidcore_tess::{FacePlan, MeshTolerance, TessPlan};
+ 
+ const TOL: f64 = 0.005;
+ 
++/// The parallel sweep's gated figure for `spline_revolved.step` at
++/// [`TOL`] (see the multi-face verdict pin below).
++const GOLDEN_GATED: f64 = 5.5873687815301025e-3;
++
+ fn solid(file: &str) -> StepSolid {
+     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/models").join(file);
+     let bytes = std::fs::read(&path).unwrap_or_default();
+@@ -203,3 +207,54 @@ fn a_face_with_no_surface_to_measure_is_refused_by_name() {
+         assert!(refusal.contains("deviation not measurable") && refusal.contains("NoSurface"), "{refusal}");
+     }
+ }
++
++/// Pin (#4200 review): the parallel sweep's verdict for a multi-face
++/// in-tree fixture is the serial one, every run. `spline_revolved.step`
++/// (six faces: a spline top dome, a revolved wall, planes) plans at
++/// [`TOL`] and measures in full (the parallel sweep, faces over the
++/// sweep pool). The same plan is measured again face by face, each face
++/// alone: a one-face plan never starts pool work, so it sweeps on the
++/// calling thread with the full budget, as the serial sweep granted it.
++/// The fold here is `measure_inner`'s own fold. The parallel figures,
++/// the serial fold, and the recorded golden (samples, gated,
++/// worst_face) must all agree: the parallel verdict is the serial one
++/// and it does not move run to run.
++#[test]
++fn the_parallel_sweep_of_a_multi_face_fixture_is_the_serial_verdict() {
++    let s = solid("spline_revolved.step");
++    let (plan, _) = solidcore_tess::plan(&s.record, &MeshTolerance::chord(TOL), 1.8)
++        .expect("spline_revolved.step plans");
++    assert!(plan.faces.len() > 1, "multi-face fixture: {} faces", plan.faces.len());
++    let stop = CancelToken::new();
++    let par = mesh_deviation::measure(&plan, &s.record, &stop).expect("the plan measures in full");
++    // Each face alone on the calling thread, in plan order.
++    let (mut gated, mut samples) = (0.0_f64, 0usize);
++    let mut worst = (0.0_f64, None);
++    for f in &plan.faces {
++        if f.triangles.is_empty() {
++            continue;
++        }
++        let alone = TessPlan {
++            surfaces: f.surface.map(|k| plan.surfaces[k as usize].clone()).into_iter().collect(),
++            faces: vec![FacePlan { surface: Some(0), ..f.clone() }],
++            ..TessPlan::default()
++        };
++        let d = mesh_deviation::measure(&alone, &s.record, &stop).expect("one face measures");
++        assert_eq!(d.worst_face, Some(f.face), "the lone face names itself");
++        gated = gated.max(d.gated);
++        samples = samples.saturating_add(d.samples);
++        if d.gated > worst.0 || worst.1.is_none() {
++            worst = (d.gated, Some(f.face));
++        }
++    }
++    assert_eq!(par.samples, samples, "samples: parallel vs serial fold");
++    assert_eq!(par.gated, gated, "gated: parallel vs serial fold");
++    assert_eq!(par.worst_face, worst.1, "worst_face: parallel vs serial fold");
++    assert!(par.gated > 0.0, "the fixture's gates are measured, not exact zeros");
++    // The golden: the parallel sweep's figures, recorded. A change here
++    // is a changed verdict or a changed plan - re-triage before editing.
++    println!("spline_revolved @ {TOL}: samples={} gated={:.17e} worst_face={:?}", par.samples, par.gated, par.worst_face);
++    assert_eq!(par.samples, 101841, "samples golden");
++    assert_eq!(par.worst_face, Some(2), "worst_face golden");
++    assert_eq!(par.gated, GOLDEN_GATED, "gated golden {} vs {}", par.gated, GOLDEN_GATED);
++}
+
+From 0ff936416ee75a4a2a9d0a7923f9cab9836d9b6b Mon Sep 17 00:00:00 2001
+From: tbrasselle <tbrasselle@gmail.com>
+Date: Wed, 2 Dec 2026 00:47:59 -0500
+Subject: [PATCH 3/3] fix(kernel): the probe keeps an error the serial sweep
+ would meet first
+
+The probe walk broke on the first Err whenever the cross-face over flag
+was set, but the flag does not name the face that tripped. An error at
+plan index k, met while a later face had tripped, was dropped, and the
+caller judged an empty figure: an unmeasured mesh accepted. The break
+now uses the serial break condition: break only when the faces before k
+already trip the acceptance expression (bound + snap > tol on the
+partial figure); otherwise return the error, as the full sweep does.
+
+Pins: a BadIndex at plan index 0 with a later tripping face returns the
+error, the same as measure_within; a multi-face probe stops on a trip
+and is byte-identical to measure_within on a pass. The multi-face
+golden compares gated with a relative tolerance, and the gate map of
+machining_mesh_bounds.rs names camcraft_kernel::mesh_sweep.
+
+Refs #4200
+---
+ crates/kernel/src/mesh_deviation.rs          | 25 ++++++---
+ crates/kernel/tests/machining_mesh.rs        | 55 ++++++++++++++++++++
+ crates/kernel/tests/machining_mesh_bounds.rs | 45 +++++++++++++++-
+ 3 files changed, 116 insertions(+), 9 deletions(-)
+
+diff --git a/crates/kernel/src/mesh_deviation.rs b/crates/kernel/src/mesh_deviation.rs
+index b767e36482..c79da36c95 100644
+--- a/crates/kernel/src/mesh_deviation.rs
++++ b/crates/kernel/src/mesh_deviation.rs
+@@ -228,13 +228,24 @@ fn measure_inner(plan: &TessPlan, record: &brep::Brep, tol_mm: Option<f64>, prob
+                 if stop.is_cancelled() {
+                     return Err(Unmeasured::Cancelled);
+                 }
+-                // On a probe sweep the flag is the serial break: a face
+-                // past the trip can lose its own error into the race,
+-                // where the serial sweep never started that face. The
+-                // partial figure stands, and the caller judges the exact
+-                // expression on it (#4632). A full sweep has no flag and
+-                // keeps the refusal.
+-                if over.load(Ordering::Relaxed) {
++                // The probe's cross-face stop is the serial break
++                // condition: break on an error at plan index `k` only when
++                // the faces before `k` already trip the acceptance
++                // expression, `bound + snap > tol` on the partial figure
++                // (`g` of each found face is the bound the face returned).
++                // The serial sweep breaks at the first face whose
++                // cumulative bound trips, so an error the serial sweep
++                // would have met first is the sweep's finding, not one a
++                // later face's trip may absorb: return it. A trip face's
++                // returned gate can sit below the trip when it soft-stopped
++                // on another face's flag; the rule then returns the error,
++                // which is the refusal - the safe side. A full sweep has no
++                // stop rule and always keeps the refusal.
++                let tripped_before = probe.is_some_and(|p| {
++                    let bound = found.iter().flatten().map(|f| f.g).fold(0.0_f64, f64::max);
++                    p.is_over(bound)
++                });
++                if tripped_before {
+                     break;
+                 }
+                 return Err(e);
+diff --git a/crates/kernel/tests/machining_mesh.rs b/crates/kernel/tests/machining_mesh.rs
+index 253f8e9eba..8400b621a0 100644
+--- a/crates/kernel/tests/machining_mesh.rs
++++ b/crates/kernel/tests/machining_mesh.rs
+@@ -239,6 +239,61 @@ fn a_probe_keeps_going_to_an_over_tolerance_face_after_a_boundary_face() {
+     assert_eq!(d.worst_face, Some(5), "the probe must reach the over-tolerance face");
+ }
+ 
++/// #4200 (review round 2): the probe's break on an error is the serial
++/// sweep's break condition. An error at plan index `k` is returned unless
++/// the faces before `k` already trip the acceptance expression. A face
++/// that errors at index 0 can never be absorbed by a later face's trip:
++/// the serial sweep would have met the error first. Without this, a probe
++/// could hand back `Deviation::default()` for a plan it never finished -
++/// an unmeasured mesh accepted.
++#[test]
++fn a_probe_returns_the_error_of_the_first_plan_face_even_when_a_later_face_trips() {
++    let s = solid("spline_revolved.step");
++    let (mut plan, _) = solidcore_tess::plan(&s.record, &MeshTolerance::chord(TOL), 1.8)
++        .expect("spline_revolved.step must plan at the app chord");
++    // The error face goes to plan index 0. The cheapest face to measure is
++    // picked, so its error is in hand long before the later faces reach
++    // their trip.
++    let err_at = plan
++        .faces
++        .iter()
++        .enumerate()
++        .min_by_key(|(_, f)| f.uv.len())
++        .map(|(i, _)| i)
++        .expect("the fixture has faces");
++    plan.faces.swap(0, err_at);
++    let bad = plan.faces[0].face;
++    // Premise: on the clean plan, a later face trips the acceptance
++    // expression at this tolerance, and it is not the error face.
++    let tol = TOL;
++    let snap = camcraft_kernel::mesh_weld::SNAP_MOVE_MM;
++    let stop = CancelToken::new();
++    let trip = mesh_deviation::measure_probe(&plan, &s.record, tol, snap, &stop)
++        .expect("the clean plan must measure");
++    assert!(
++        mesh_deviation::probe_is_over(trip.largest(), tol, snap),
++        "premise: a later face must trip at this tolerance: {:?}",
++        trip
++    );
++    assert_ne!(
++        trip.worst_face,
++        Some(bad),
++        "premise: the tripping face must not be the error face"
++    );
++    // A triangle that names a node the face does not have: `BadIndex`, met
++    // at the face's first triangle, before any over flag can matter.
++    plan.faces[0].triangles[0] = [u32::MAX, 0, 1];
++    let probe = mesh_deviation::measure_probe(&plan, &s.record, tol, snap, &stop)
++        .expect_err("the probe must return the first face's error, not a partial figure");
++    let full = mesh_deviation::measure_within(&plan, &s.record, tol, &stop)
++        .expect_err("the full sweep must refuse the same plan");
++    assert_eq!(probe, full, "the probe's error is the full sweep's error");
++    assert!(
++        matches!(probe, mesh_deviation::Unmeasured::BadIndex { face } if face == bad),
++        "the error is the first plan face's BadIndex: {probe:?}"
++    );
++}
++
+ /// Move one face's plane along its normal by `mm`, leaving the plan and the
+ /// other record faces untouched (the analytic measure reads the record).
+ fn offset_plane(record: &mut solidcore_record::brep::Brep, face: usize, mm: f64) {
+diff --git a/crates/kernel/tests/machining_mesh_bounds.rs b/crates/kernel/tests/machining_mesh_bounds.rs
+index eaae8e16b3..3cb112dff0 100644
+--- a/crates/kernel/tests/machining_mesh_bounds.rs
++++ b/crates/kernel/tests/machining_mesh_bounds.rs
+@@ -4,7 +4,8 @@
+ //!
+ //! Gate map (M12.1): covers camcraft_kernel::machining_mesh,
+ //! camcraft_kernel::mesh_bound, camcraft_kernel::mesh_bound_blossom,
+-//! camcraft_kernel::mesh_bound_spline, camcraft_kernel::mesh_deviation.
++//! camcraft_kernel::mesh_bound_spline, camcraft_kernel::mesh_deviation,
++//! camcraft_kernel::mesh_sweep.
+ 
+ use std::path::PathBuf;
+ 
+@@ -256,5 +257,45 @@ fn the_parallel_sweep_of_a_multi_face_fixture_is_the_serial_verdict() {
+     println!("spline_revolved @ {TOL}: samples={} gated={:.17e} worst_face={:?}", par.samples, par.gated, par.worst_face);
+     assert_eq!(par.samples, 101841, "samples golden");
+     assert_eq!(par.worst_face, Some(2), "worst_face golden");
+-    assert_eq!(par.gated, GOLDEN_GATED, "gated golden {} vs {}", par.gated, GOLDEN_GATED);
++    // A relative tolerance, not an exact equality: the figure crosses
++    // trigonometric evaluations, whose last bits can differ between
++    // platforms. The parallel-versus-serial asserts above stay exact.
++    let drift = (par.gated - GOLDEN_GATED).abs();
++    assert!(
++        drift <= GOLDEN_GATED.abs() * 1e-9,
++        "gated golden {} vs {} (drift {drift:e})",
++        par.gated,
++        GOLDEN_GATED
++    );
++}
++
++/// The probe path on the same multi-face fixture: a tolerance the
++/// fixture's own bound trips makes the probe stop with a partial figure
++/// that trips the acceptance expression, and a tolerance no face can
++/// reach gives the full sweep's figure exactly (a probe that never stops
++/// is byte-identical to [`mesh_deviation::measure_within`], the same
++/// refinement rule).
++#[test]
++fn the_multi_face_probe_stops_on_a_trip_and_matches_the_full_sweep_on_a_pass() {
++    let s = solid("spline_revolved.step");
++    let (plan, _) = solidcore_tess::plan(&s.record, &MeshTolerance::chord(TOL), 1.8)
++        .expect("spline_revolved.step plans");
++    let stop = CancelToken::new();
++    let snap = camcraft_kernel::mesh_weld::SNAP_MOVE_MM;
++    let trip_tol = GOLDEN_GATED * 0.5;
++    let stopped = mesh_deviation::measure_probe(&plan, &s.record, trip_tol, snap, &stop)
++        .expect("a stopped probe hands back its partial figure");
++    assert!(
++        mesh_deviation::probe_is_over(stopped.largest(), trip_tol, snap),
++        "the partial figure must trip the acceptance expression: {:?}",
++        stopped
++    );
++    // A tolerance past every bound of the fixture: the probe never stops
++    // and must hand back the full sweep's figure, byte for byte.
++    let pass_tol = 1.0;
++    let full = mesh_deviation::measure_within(&plan, &s.record, pass_tol, &stop)
++        .expect("the full sweep measures every face");
++    let passed = mesh_deviation::measure_probe(&plan, &s.record, pass_tol, snap, &stop)
++        .expect("a probe that never stops measures in full");
++    assert_eq!(passed, full, "a probe that never stops is the full sweep");
+ }

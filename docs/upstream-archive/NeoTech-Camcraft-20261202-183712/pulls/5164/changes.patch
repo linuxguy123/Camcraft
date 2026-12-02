@@ -1,0 +1,2110 @@
+From 4c5c4551c76867f9dd629d49161d0ce497032deb Mon Sep 17 00:00:00 2001
+From: Fisher Misenko <270999722+FS-Machineworks@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 19:47:23 -0500
+Subject: [PATCH 1/2] feat(mcp): add an opt-in stdio client for external MCP
+ servers (#3812)
+
+---
+ crates/app/src/lib.rs                         |   2 +
+ crates/app/src/mcp/external_child.rs          | 158 +++++++++++
+ crates/app/src/mcp/external_client.rs         | 267 ++++++++++++++++++
+ crates/app/src/mcp/external_tools.rs          | 141 +++++++++
+ crates/app/src/mcp/mod.rs                     |   6 +
+ crates/app/src/mcp/provider.rs                |  13 +-
+ crates/app/src/prefs.rs                       |  13 +
+ crates/app/src/prefs_mcp.rs                   | 150 ++++++++++
+ crates/app/tests/mcp_provider.rs              |   8 +-
+ .../app/tests/mcp_provider/external_client.rs | 266 +++++++++++++++++
+ .../app/tests/mcp_provider/external_tools.rs  | 136 +++++++++
+ crates/app/tests/view_prefs.rs                |  78 ++++-
+ crates/ui/src/egui_app/tests/prefs_door.rs    |  22 ++
+ crates/ui/src/state_prefs.rs                  |   8 +-
+ docs/decisions/3812-mcp-client.md             |  60 ++++
+ testdata/stubs/mcp_stub.sh                    |  57 ++++
+ 16 files changed, 1379 insertions(+), 6 deletions(-)
+ create mode 100644 crates/app/src/mcp/external_child.rs
+ create mode 100644 crates/app/src/mcp/external_client.rs
+ create mode 100644 crates/app/src/mcp/external_tools.rs
+ create mode 100644 crates/app/src/prefs_mcp.rs
+ create mode 100644 crates/app/tests/mcp_provider/external_client.rs
+ create mode 100644 crates/app/tests/mcp_provider/external_tools.rs
+ create mode 100644 docs/decisions/3812-mcp-client.md
+ create mode 100755 testdata/stubs/mcp_stub.sh
+
+diff --git a/crates/app/src/lib.rs b/crates/app/src/lib.rs
+index 3ea3012d9c..971fc43e64 100644
+--- a/crates/app/src/lib.rs
++++ b/crates/app/src/lib.rs
+@@ -115,6 +115,8 @@ pub mod raster;
+ // #877: the theme and colour-vision mode, kept per user (not per project).
+ pub mod prefs;
+ mod prefs_setups;
++// #3812: the external MCP servers of prefs.json.
++mod prefs_mcp;
+ // #2428: startup update check against GitHub Releases (native only for HTTP).
+ pub mod update_check;
+ pub mod recent;
+diff --git a/crates/app/src/mcp/external_child.rs b/crates/app/src/mcp/external_child.rs
+new file mode 100644
+index 0000000000..af9d19066a
+--- /dev/null
++++ b/crates/app/src/mcp/external_child.rs
+@@ -0,0 +1,158 @@
++//! The child process of an external MCP server (#3812): a bounded reader
++//! thread, a writer thread, and a shutdown that always ends.
++//! Provenance: the stdio transport and its shutdown order in the public MCP
++//! specification, revision 2025-06-18; our own code over `std::process`.
++
++use std::io::{BufRead, BufReader, Read, Write};
++use std::process::{Child, Command, Stdio};
++use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
++use std::time::{Duration, Instant};
++
++use serde_json::Value;
++
++/// How often the shutdown looks at the child.
++const POLL: Duration = Duration::from_millis(15);
++/// How long a killed child may take to be collected.
++const REAP: Duration = Duration::from_secs(2);
++/// Messages that wait between the reader thread and the caller. A full
++/// queue stops the reader, so a server that floods holds no more than this.
++const QUEUE: usize = 4;
++/// Messages that wait for the writer thread: CamCraft's own, which are
++/// small. A server that never reads fills it, and the session ends.
++const SEND_QUEUE: usize = 256;
++/// A variable whose name has one of these words does not reach the child:
++/// CamCraft's own provider keys can be in the environment (`ai::secret`).
++const SECRET_NAMES: &[&str] = &["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL"];
++
++/// A running server. Dropping it stops the child.
++pub(super) struct ServerProcess {
++    child: Child,
++    input: Option<SyncSender<String>>,
++    output: Option<Receiver<Result<Value, String>>>,
++    grace: Duration,
++}
++
++impl ServerProcess {
++    /// Start `command` with `args` as they are: no shell reads them.
++    pub(super) fn spawn(command: &str, args: &[String], max_line: usize, grace: Duration) -> Result<Self, String> {
++        let mut builder = Command::new(command);
++        builder.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
++        for (name, _) in std::env::vars_os() {
++            let upper = name.to_string_lossy().to_ascii_uppercase();
++            if SECRET_NAMES.iter().any(|word| upper.contains(word)) {
++                builder.env_remove(&name);
++            }
++        }
++        let mut child = builder.spawn().map_err(|e| format!("not started: {e}"))?;
++        let (stdin, stdout) = (child.stdin.take(), child.stdout.take());
++        // From here each early return drops `process`, which stops the child.
++        let mut process = Self { child, input: None, output: None, grace };
++        let (Some(mut stdin), Some(stdout)) = (stdin, stdout) else {
++            return Err("not started: the child has no pipes".into());
++        };
++        let (input, lines) = mpsc::sync_channel::<String>(SEND_QUEUE);
++        thread("mcp-external-write", move || {
++            for line in lines {
++                if stdin.write_all(line.as_bytes()).and_then(|()| stdin.flush()).is_err() {
++                    break;
++                }
++            }
++        })?;
++        process.input = Some(input);
++        let (messages, output) = mpsc::sync_channel(QUEUE);
++        thread("mcp-external-read", move || {
++            let mut reader = BufReader::new(stdout);
++            loop {
++                let message = read_message(&mut reader, max_line);
++                let last = message.is_err();
++                if messages.send(message).is_err() || last {
++                    break;
++                }
++            }
++        })?;
++        process.output = Some(output);
++        Ok(process)
++    }
++
++    /// Queue one message. Never blocks: a child that reads nothing fills
++    /// the queue, and that is an error.
++    pub(super) fn send(&self, message: &Value) -> Result<(), String> {
++        let sent = self.input.as_ref().map(|input| input.try_send(format!("{message}\n")));
++        match sent {
++            Some(Ok(())) => Ok(()),
++            Some(Err(TrySendError::Full(_))) => Err("the server does not read its input".into()),
++            Some(Err(TrySendError::Disconnected(_))) | None => Err("the server closed its input".into()),
++        }
++    }
++
++    /// The next message, `None` when none came in `wait`. An error is the
++    /// end of the session.
++    pub(super) fn receive(&self, wait: Duration) -> Result<Option<Value>, String> {
++        match self.output.as_ref().map(|output| output.recv_timeout(wait)) {
++            Some(Ok(message)) => message.map(Some),
++            Some(Err(RecvTimeoutError::Timeout)) => Ok(None),
++            Some(Err(RecvTimeoutError::Disconnected)) | None => Err("the server closed its output".into()),
++        }
++    }
++
++    /// Whether the child ended in `limit`. A child that cannot be asked
++    /// counts as running.
++    fn ended(&mut self, limit: Duration) -> bool {
++        let started = Instant::now();
++        loop {
++            if matches!(self.child.try_wait(), Ok(Some(_))) {
++                return true;
++            }
++            if started.elapsed() >= limit {
++                return false;
++            }
++            std::thread::sleep(POLL);
++        }
++    }
++}
++
++impl Drop for ServerProcess {
++    /// Close its input, give it the grace time, then kill and collect it.
++    /// The pipe threads are not joined: a grandchild can hold a pipe open.
++    fn drop(&mut self) {
++        self.input = None;
++        self.output = None;
++        if self.ended(self.grace) {
++            return;
++        }
++        if let Err(e) = self.child.kill() {
++            tracing::warn!("mcp: an external server was not stopped: {e}");
++        }
++        if !self.ended(REAP) {
++            tracing::warn!("mcp: an external server did not end after it was stopped");
++        }
++    }
++}
++
++fn thread(name: &str, run: impl FnOnce() + Send + 'static) -> Result<(), String> {
++    let spawned = std::thread::Builder::new().name(name.to_owned()).spawn(run);
++    spawned.map(drop).map_err(|e| format!("not started: {e}"))
++}
++
++/// One JSON object line. No more than `max_line` bytes are held.
++fn read_message(reader: &mut impl BufRead, max_line: usize) -> Result<Value, String> {
++    loop {
++        let mut line = Vec::new();
++        let limit = (max_line as u64).saturating_add(1);
++        reader.by_ref().take(limit).read_until(b'\n', &mut line).map_err(|e| format!("reading the server failed: {e}"))?;
++        if line.last() != Some(&b'\n') {
++            return Err(if line.len() > max_line {
++                format!("the server sent a line longer than {max_line} bytes")
++            } else {
++                "the server closed its output".into()
++            });
++        }
++        if line.iter().all(u8::is_ascii_whitespace) {
++            continue;
++        }
++        return match serde_json::from_slice(&line) {
++            Ok(message @ Value::Object(_)) => Ok(message),
++            _ => Err("the server sent a line that is not a JSON-RPC message".into()),
++        };
++    }
++}
+diff --git a/crates/app/src/mcp/external_client.rs b/crates/app/src/mcp/external_client.rs
+new file mode 100644
+index 0000000000..e3e4ae9a05
+--- /dev/null
++++ b/crates/app/src/mcp/external_client.rs
+@@ -0,0 +1,267 @@
++//! An opt-in stdio client for an external MCP server (#3812): handshake,
++//! `tools/list` and `tools/call`, each under a time limit and a cancel flag.
++//! Provenance: the public MCP specification, revision 2025-06-18 (Lifecycle,
++//! Transports, Cancellation, Ping, Tools) over JSON-RPC 2.0; no MCP SDK.
++
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::time::{Duration, Instant};
++
++use serde_json::{Value, json};
++
++use super::external_child::ServerProcess;
++use super::external_tools::{self, ExternalTool};
++use super::METHOD_NOT_FOUND;
++use crate::prefs::ExternalMcpServer;
++
++/// The one protocol revision this client speaks.
++pub const PROTOCOL: &str = "2025-06-18";
++/// How often a wait looks at the cancel flag.
++const POLL: Duration = Duration::from_millis(25);
++/// The most `tools/list` pages that one listing reads.
++const MAX_PAGES: usize = 32;
++/// The most tools that one server may list.
++const MAX_TOOLS: usize = 1024;
++
++/// The limits of one session.
++#[derive(Clone, Copy, Debug)]
++pub struct Limits {
++    pub handshake: Duration,
++    /// Each request after the handshake.
++    pub call: Duration,
++    /// How long the child may take to end after its input closes.
++    pub shutdown: Duration,
++    /// The longest line that the server may send, in bytes.
++    pub max_line: usize,
++}
++
++impl Default for Limits {
++    fn default() -> Self {
++        Self {
++            handshake: Duration::from_secs(10),
++            call: Duration::from_secs(60),
++            shutdown: Duration::from_millis(500),
++            max_line: super::MAX_LINE_BYTES,
++        }
++    }
++}
++
++/// Why a request has no answer.
++#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
++pub enum ClientError {
++    #[error("the external MCP server '{0}' is not enabled")]
++    Disabled(String),
++    /// The caller asked for something that is never sent.
++    #[error("{0}")]
++    Refused(String),
++    /// The session has ended. A new `connect` is the way back.
++    #[error("the external MCP server is closed: {0}")]
++    Closed(String),
++    /// The answer breaks the protocol; the session goes on.
++    #[error("the external MCP server sent a bad answer: {0}")]
++    BadAnswer(String),
++    #[error("the external MCP server did not answer {0} in time")]
++    Timeout(&'static str),
++    #[error("{0} was cancelled")]
++    Cancelled(&'static str),
++    #[error("the external MCP server refused: {message} ({code})")]
++    Rpc { code: i64, message: String },
++}
++
++/// A `tools/list` result: the tools on offer, and a note for each refused.
++#[derive(Clone, Debug, PartialEq)]
++pub struct Listing {
++    pub tools: Vec<ExternalTool>,
++    pub refused: Vec<String>,
++}
++
++/// One session with one server. Dropping it stops the server.
++pub struct ExternalClient {
++    server_id: String,
++    process: Option<ServerProcess>,
++    /// Why `process` is gone.
++    ended: String,
++    limits: Limits,
++    last_id: u64,
++    tools: Vec<ExternalTool>,
++}
++
++impl ExternalClient {
++    /// Start an enabled server and shake hands. On an error the child is
++    /// stopped before this returns.
++    pub fn connect(server: &ExternalMcpServer, limits: Limits, cancel: &AtomicBool) -> Result<Self, ClientError> {
++        server.check().map_err(ClientError::Refused)?;
++        if !server.enabled {
++            return Err(ClientError::Disabled(server.id.clone()));
++        }
++        let process = ServerProcess::spawn(&server.command, &server.args, limits.max_line, limits.shutdown)
++            .map_err(ClientError::Closed)?;
++        let mut client = Self {
++            server_id: server.id.clone(),
++            process: Some(process),
++            ended: String::new(),
++            limits,
++            last_id: 0,
++            tools: Vec::new(),
++        };
++        let hello = client.request(
++            "initialize",
++            json!({
++                "protocolVersion": PROTOCOL,
++                "capabilities": {},
++                "clientInfo": { "name": "camcraft", "version": env!("CARGO_PKG_VERSION") },
++            }),
++            limits.handshake,
++            cancel,
++        )?;
++        if hello["protocolVersion"].as_str() != Some(PROTOCOL) {
++            return Err(client.close(format!("it does not speak MCP {PROTOCOL}")));
++        }
++        if !hello["capabilities"]["tools"].is_object() {
++            return Err(client.close("it offers no tools".into()));
++        }
++        client.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))?;
++        Ok(client)
++    }
++
++    /// The time limit of each request from now on.
++    pub fn set_call_limit(&mut self, limit: Duration) {
++        self.limits.call = limit;
++    }
++
++    /// Every page of `tools/list`, under the namespaced names.
++    pub fn list_tools(&mut self, cancel: &AtomicBool) -> Result<Listing, ClientError> {
++        let mut rows = Vec::new();
++        let mut params = json!({});
++        for _ in 0..MAX_PAGES {
++            let mut page = self.request("tools/list", params, self.limits.call, cancel)?;
++            let Value::Array(more) = page["tools"].take() else {
++                return Err(ClientError::BadAnswer("tools/list has no list of tools".into()));
++            };
++            rows.extend(more);
++            if rows.len() > MAX_TOOLS {
++                return Err(ClientError::BadAnswer(format!("it lists more than {MAX_TOOLS} tools")));
++            }
++            match page["nextCursor"].as_str() {
++                Some(cursor) => params = json!({ "cursor": cursor }),
++                None => {
++                    let (tools, refused) =
++                        external_tools::from_list(&self.server_id, &rows).map_err(ClientError::Refused)?;
++                    self.tools.clone_from(&tools);
++                    return Ok(Listing { tools, refused });
++                }
++            }
++        }
++        Err(ClientError::BadAnswer(format!("its tool list has more than {MAX_PAGES} pages")))
++    }
++
++    /// Call a tool of the last [`Self::list_tools`] by its full name. The
++    /// answer is the MCP result as it came, with its `isError`.
++    pub fn call_tool(&mut self, full_name: &str, arguments: &Value, cancel: &AtomicBool) -> Result<Value, ClientError> {
++        let Some(tool) = self.tools.iter().find(|t| t.full_name() == full_name) else {
++            return Err(ClientError::Refused(format!("unknown external tool '{full_name}'")));
++        };
++        if !arguments.is_object() {
++            return Err(ClientError::Refused(format!("{full_name}.arguments must be an object")));
++        }
++        let params = json!({ "name": tool.remote_name(), "arguments": arguments });
++        let result = self.request("tools/call", params, self.limits.call, cancel)?;
++        if result["content"].is_array() {
++            Ok(result)
++        } else {
++            Err(ClientError::BadAnswer("tools/call has no content".into()))
++        }
++    }
++
++    /// Send one request and wait for its answer. An answer to an earlier
++    /// request, late or repeated, is dropped.
++    fn request(&mut self, method: &'static str, params: Value, limit: Duration, cancel: &AtomicBool) -> Result<Value, ClientError> {
++        let started = Instant::now();
++        if cancel.load(Ordering::Relaxed) {
++            return Err(ClientError::Cancelled(method));
++        }
++        self.last_id = self.last_id.saturating_add(1);
++        let id = json!(self.last_id);
++        self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))?;
++        loop {
++            let left = limit.saturating_sub(started.elapsed());
++            let stopped = if cancel.load(Ordering::Relaxed) {
++                Some((ClientError::Cancelled(method), "cancelled"))
++            } else if left.is_zero() {
++                Some((ClientError::Timeout(method), "timed out"))
++            } else {
++                None
++            };
++            if let Some((error, reason)) = stopped {
++                self.abandon(method, &id, reason);
++                return Err(error);
++            }
++            let received = match &self.process {
++                Some(process) => process.receive(left.min(POLL)),
++                None => return Err(ClientError::Closed(self.ended.clone())),
++            };
++            let mut message = match received {
++                Ok(Some(message)) => message,
++                Ok(None) => continue,
++                Err(why) => return Err(self.close(why)),
++            };
++            if message["jsonrpc"] != "2.0" {
++                return Err(self.close("it sent a message that is not JSON-RPC 2.0".into()));
++            }
++            if message.get("method").is_some() {
++                self.answer(&message)?;
++            } else if message["id"] == id {
++                return match (message.get("error").is_some(), message["result"].take()) {
++                    (true, _) => Err(ClientError::Rpc {
++                        code: message["error"]["code"].as_i64().unwrap_or_default(),
++                        message: message["error"]["message"].as_str().unwrap_or_default().to_owned(),
++                    }),
++                    (false, result @ Value::Object(_)) => Ok(result),
++                    (false, _) => Err(ClientError::BadAnswer(format!("{method} has no result"))),
++                };
++            }
++        }
++    }
++
++    /// Tell the server that nobody waits for `id`. The protocol does not
++    /// permit that for `initialize`: that session ends.
++    fn abandon(&mut self, method: &str, id: &Value, reason: &str) {
++        if method == "initialize" {
++            self.close(format!("initialize {reason}"));
++            return;
++        }
++        let note = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled",
++            "params": { "requestId": id, "reason": reason } });
++        // A send that fails ends the session; the caller has its error.
++        let _ = self.send(&note);
++    }
++
++    /// A message that the server starts: a ping gets its answer, any other
++    /// request is refused, and a notification needs nothing.
++    fn answer(&mut self, message: &Value) -> Result<(), ClientError> {
++        let Some(id) = message.get("id") else {
++            return Ok(());
++        };
++        let reply = if message["method"] == "ping" {
++            json!({ "jsonrpc": "2.0", "id": id, "result": {} })
++        } else {
++            super::rpc_error(id.clone(), METHOD_NOT_FOUND, "this client offers no methods")
++        };
++        self.send(&reply)
++    }
++
++    fn send(&mut self, message: &Value) -> Result<(), ClientError> {
++        let sent = match &self.process {
++            Some(process) => process.send(message),
++            None => return Err(ClientError::Closed(self.ended.clone())),
++        };
++        sent.map_err(|why| self.close(why))
++    }
++
++    /// End the session: the child is stopped here.
++    fn close(&mut self, why: String) -> ClientError {
++        self.process = None;
++        tracing::warn!("mcp: external server '{}' closed: {why}", self.server_id);
++        self.ended.clone_from(&why);
++        ClientError::Closed(why)
++    }
++}
+diff --git a/crates/app/src/mcp/external_tools.rs b/crates/app/src/mcp/external_tools.rs
+new file mode 100644
+index 0000000000..39049f9282
+--- /dev/null
++++ b/crates/app/src/mcp/external_tools.rs
+@@ -0,0 +1,141 @@
++//! The tools of an external MCP server under CamCraft's names (#3812):
++//! `<server_id>__<tool>`, so that none can shadow a built-in tool.
++//! Provenance: the public MCP specification, revision 2025-06-18 (Tools);
++//! the name limits are in the public Anthropic, OpenAI and Gemini tool documentation.
++
++use std::collections::BTreeSet;
++
++use serde_json::{Map, Value, json};
++
++use super::tools as registry;
++
++/// What parts a server id from a tool name.
++pub const SEPARATOR: &str = "__";
++/// The longest tool name that each provider takes.
++const NAME_MAX: usize = 64;
++/// The longest server id.
++const ID_MAX: usize = 32;
++
++/// One external tool whose name and schema passed the checks of
++/// [`from_list`]. Private fields keep it that way.
++#[derive(Clone, Debug, PartialEq)]
++pub struct ExternalTool {
++    full_name: String,
++    remote_name: String,
++    description: String,
++    schema: Value,
++}
++
++impl ExternalTool {
++    /// `<server_id>__<tool>`: the only name that a model sees.
++    #[must_use]
++    pub fn full_name(&self) -> &str {
++        &self.full_name
++    }
++
++    /// The name that the server itself knows.
++    #[must_use]
++    pub fn remote_name(&self) -> &str {
++        &self.remote_name
++    }
++
++    #[must_use]
++    pub fn description(&self) -> &str {
++        &self.description
++    }
++
++    #[must_use]
++    pub fn schema(&self) -> &Value {
++        &self.schema
++    }
++}
++
++/// A server id starts with a letter and has letters, digits and `-` only.
++/// With no underscore in it, the first `__` of a full name ends the id.
++pub fn check_server_id(id: &str) -> Result<(), String> {
++    let legal = id.len() <= ID_MAX
++        && id.starts_with(|c: char| c.is_ascii_alphabetic())
++        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
++    if legal {
++        Ok(())
++    } else {
++        Err(format!("a server id is a letter, then letters, digits or '-', at most {ID_MAX} characters"))
++    }
++}
++
++/// The tools of a `tools/list` answer that CamCraft can offer, and one note
++/// for each that it refuses. A refused tool never hides the others.
++pub fn from_list(server_id: &str, rows: &[Value]) -> Result<(Vec<ExternalTool>, Vec<String>), String> {
++    check_server_id(server_id)?;
++    let built_in: BTreeSet<String> =
++        registry::list().iter().filter_map(|t| t["name"].as_str().map(str::to_owned)).collect();
++    let (mut tools, mut refused, mut seen) = (Vec::new(), Vec::new(), BTreeSet::new());
++    for (index, row) in rows.iter().enumerate() {
++        match read(server_id, row) {
++            Err(why) => refused.push(format!("{server_id}: tool {} refused: {why}", index + 1)),
++            Ok(tool) if built_in.contains(&tool.full_name) => {
++                refused.push(format!("{}: refused: a built-in tool has this name", tool.full_name));
++            }
++            Ok(tool) if !seen.insert(tool.full_name.clone()) => {
++                refused.push(format!("{}: refused: the server lists this name twice", tool.full_name));
++            }
++            Ok(tool) => tools.push(tool),
++        }
++    }
++    Ok((tools, refused))
++}
++
++fn read(server_id: &str, row: &Value) -> Result<ExternalTool, String> {
++    let name = row["name"].as_str().filter(|n| !n.is_empty()).ok_or("it has no name")?;
++    let full_name = format!("{server_id}{SEPARATOR}{name}");
++    let shown: String = name.chars().take(NAME_MAX).collect();
++    if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
++        return Err(format!("name {shown:?} has a character other than a letter, a digit, '_' or '-'"));
++    }
++    if full_name.len() > NAME_MAX {
++        return Err(format!("name {shown:?} with its prefix is longer than {NAME_MAX} characters"));
++    }
++    let schema = schema(&row["inputSchema"]).map_err(|why| format!("{shown:?}: {why}"))?;
++    Ok(ExternalTool {
++        full_name,
++        remote_name: name.to_owned(),
++        description: row["description"].as_str().unwrap_or_default().to_owned(),
++        schema,
++    })
++}
++
++/// A schema that each provider takes. One refused schema fails a whole chat
++/// request, so a tool that would do that is not offered.
++fn schema(raw: &Value) -> Result<Value, String> {
++    let mut out: Map<String, Value> = raw.as_object().cloned().ok_or("inputSchema is not an object")?;
++    if out.get("type") != Some(&json!("object")) {
++        return Err("inputSchema.type is not \"object\"".into());
++    }
++    for key in ["anyOf", "oneOf", "allOf", "not", "enum"] {
++        if out.contains_key(key) {
++            return Err(format!("inputSchema has '{key}' at its top level"));
++        }
++    }
++    if !out.entry("properties").or_insert_with(|| json!({})).is_object() {
++        return Err("inputSchema.properties is not an object".into());
++    }
++    check_refs(raw, raw)?;
++    Ok(Value::Object(out))
++}
++
++/// Each `$ref` points into the schema itself. Nothing is ever fetched.
++fn check_refs(root: &Value, at: &Value) -> Result<(), String> {
++    match at {
++        Value::Object(map) => {
++            if let Some(target) = map.get("$ref").and_then(Value::as_str) {
++                let found = target == "#" || target.strip_prefix('#').is_some_and(|p| p.starts_with('/') && root.pointer(p).is_some());
++                if !found {
++                    return Err("inputSchema has a $ref that is not in the schema".into());
++                }
++            }
++            map.values().try_for_each(|v| check_refs(root, v))
++        }
++        Value::Array(rows) => rows.iter().try_for_each(|v| check_refs(root, v)),
++        _ => Ok(()),
++    }
++}
+diff --git a/crates/app/src/mcp/mod.rs b/crates/app/src/mcp/mod.rs
+index f046c2da14..0a5aa24923 100644
+--- a/crates/app/src/mcp/mod.rs
++++ b/crates/app/src/mcp/mod.rs
+@@ -37,6 +37,12 @@ mod cutter_tools;
+ mod cutting_tools;
+ mod do_not_touch;
+ mod edit;
++// #3812: external stdio MCP servers - their tools' names, and the client.
++pub mod external_tools;
++#[cfg(not(target_arch = "wasm32"))]
++mod external_child;
++#[cfg(not(target_arch = "wasm32"))]
++pub mod external_client;
+ mod features;
+ mod fixture_profile_tools;
+ mod fixture_tools;
+diff --git a/crates/app/src/mcp/provider.rs b/crates/app/src/mcp/provider.rs
+index 0475f2d70d..da4d14d44f 100644
+--- a/crates/app/src/mcp/provider.rs
++++ b/crates/app/src/mcp/provider.rs
+@@ -1,6 +1,7 @@
+ //! Provider-neutral schemas for the live MCP tool table (#1943).
+ //! Provenance: public Anthropic Messages, OpenAI function calling and Gemini FunctionDeclaration documentation.
+ 
++use super::external_tools::ExternalTool;
+ use super::tools as registry;
+ use serde_json::{Value, json};
+ 
+@@ -43,12 +44,22 @@ pub fn tools(provider: Provider) -> Vec<Value> {
+ }
+ 
+ /// The `tools` request field for one tool set.
+-/// OpenAI stays non-strict: MCP has optional fields and typed additional properties.
+ #[must_use]
+ pub fn tools_in(provider: Provider, set: ToolSet) -> Vec<Value> {
++    tools_with_external(provider, set, &[])
++}
++
++/// The `tools` request field for one tool set and the external tools
++/// (#3812), which follow the built-in ones under their namespaced names.
++/// OpenAI stays non-strict: MCP has optional fields and typed additional properties.
++#[must_use]
++pub fn tools_with_external(provider: Provider, set: ToolSet, external: &[ExternalTool]) -> Vec<Value> {
+     let rows: Vec<Value> = registry::list()
+         .into_iter()
+         .filter(|tool| set == ToolSet::Full || tool["name"].as_str().is_some_and(|n| CORE_TOOLS.contains(&n)))
++        .chain(external.iter().map(|tool| {
++            json!({"name":tool.full_name(),"description":tool.description(),"inputSchema":tool.schema()})
++        }))
+         .map(|tool| {
+             let name = &tool["name"];
+             let description = &tool["description"];
+diff --git a/crates/app/src/prefs.rs b/crates/app/src/prefs.rs
+index 7fbe8cc54f..a0033d1268 100644
+--- a/crates/app/src/prefs.rs
++++ b/crates/app/src/prefs.rs
+@@ -25,6 +25,9 @@
+ //! converts native CAD files to STEP: where a program is installed is a
+ //! fact of this machine, not of the part (written only when set).
+ //!
++//! #3812 adds the external MCP servers (`prefs_mcp`): the programs that
++//! this person lets CamCraft start (written only when there is one).
++//!
+ //! Provenance: our own design, specced from issue #877; the folder and
+ //! the atomic write are `app::recent`'s (#662).
+ 
+@@ -56,6 +59,8 @@ pub struct ViewPrefs {
+     pub check_for_updates: bool,
+     /// #2428: UTC Unix timestamp (seconds) of the last startup update check.
+     pub last_update_check_utc: Option<u64>,
++    /// #3812: external MCP servers; each is off until the person enables it.
++    pub external_mcp_servers: Vec<ExternalMcpServer>,
+ }
+ 
+ impl Default for ViewPrefs {
+@@ -68,6 +73,7 @@ impl Default for ViewPrefs {
+             cadmpeg_path: None,
+             check_for_updates: true,
+             last_update_check_utc: None,
++            external_mcp_servers: Vec::new(),
+         }
+     }
+ }
+@@ -106,6 +112,9 @@ struct OnDisk {
+     /// #2428: written only when set (epoch seconds).
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     last_update_check_utc: Option<serde_json::Value>,
++    /// #3812: written only when there is one.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    external_mcp_servers: Option<serde_json::Value>,
+ }
+ 
+ fn vision_word(c: ColorVision) -> &'static str {
+@@ -143,6 +152,7 @@ impl ViewPrefs {
+             cadmpeg_path,
+             check_for_updates,
+             last_update_check_utc,
++            external_mcp_servers: crate::prefs_mcp::to_value(&self.external_mcp_servers),
+         };
+         serde_json::to_string_pretty(&disk).unwrap_or_else(|e| {
+             tracing::warn!("preferences not serialised: {e}");
+@@ -196,6 +206,7 @@ impl ViewPrefs {
+                 }
+             },
+         };
++        let external_mcp_servers = crate::prefs_mcp::from_value(disk.external_mcp_servers, &mut notes);
+         Ok((
+             Self {
+                 theme,
+@@ -205,6 +216,7 @@ impl ViewPrefs {
+                 cadmpeg_path,
+                 check_for_updates,
+                 last_update_check_utc,
++                external_mcp_servers,
+             },
+             notes,
+         ))
+@@ -256,6 +268,7 @@ pub fn save(path: &Path, prefs: &ViewPrefs) -> Result<(), String> {
+     })
+ }
+ 
++pub use crate::prefs_mcp::ExternalMcpServer;
+ pub use crate::prefs_setups::{
+     PanelSetups, SETUP_NAME_MAX, SETUPS_FILE_NAME, SETUPS_FORMAT, SavedSetup, load_setups,
+     save_setups, setup_name, setups_path,
+diff --git a/crates/app/src/prefs_mcp.rs b/crates/app/src/prefs_mcp.rs
+new file mode 100644
+index 0000000000..5193f321a6
+--- /dev/null
++++ b/crates/app/src/prefs_mcp.rs
+@@ -0,0 +1,150 @@
++//! The external MCP servers of `prefs.json` (#3812): which local programs
++//! the person lets CamCraft start, split from `prefs.rs` along the domain
++//! seam. They are the machine's, not the part's: no project file has them.
++//!
++//! An entry has no field for a secret, and one whose command line carries
++//! an obvious credential is refused: on load and on save, by name and
++//! never with its text. The guard knows the usual shapes only.
++//!
++//! Provenance: our own design, specced from issue #3812.
++
++use std::collections::BTreeSet;
++
++use serde::{Deserialize, Serialize};
++use serde_json::Value;
++
++use crate::mcp::external_tools::check_server_id;
++
++/// One external MCP server. Each switch is off until the person sets it.
++#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct ExternalMcpServer {
++    /// The namespace of its tools: `<id>__<tool>`.
++    pub id: String,
++    /// The program. It is started directly; no shell reads it.
++    pub command: String,
++    #[serde(default)]
++    pub args: Vec<String>,
++    /// CamCraft may start it.
++    #[serde(default)]
++    pub enabled: bool,
++    /// The SHA-256 (lower-case hex) the person trusted. Stored only.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub trusted_hash: Option<String>,
++    /// Its data may go to a cloud model. Stored only.
++    #[serde(default)]
++    pub allow_cloud_data: bool,
++    /// Its read-only tools may run without a question. Stored only.
++    #[serde(default)]
++    pub allow_read_only_auto: bool,
++}
++
++impl ExternalMcpServer {
++    /// Why this entry is not one CamCraft keeps or starts. The answer never
++    /// holds text of the command line.
++    pub fn check(&self) -> Result<(), String> {
++        check_server_id(&self.id)?;
++        if self.command.trim().is_empty() {
++            return Err("the command is empty".into());
++        }
++        if std::iter::once(&self.command).chain(&self.args).any(|text| carries_secret(text)) {
++            return Err("the command line seems to carry a secret, which prefs.json never holds".into());
++        }
++        let is_hash = |h: &String| h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
++        if !self.trusted_hash.as_ref().is_none_or(is_hash) {
++            return Err("trustedHash is not 64 lower-case hex digits".into());
++        }
++        Ok(())
++    }
++}
++
++/// Words that name a credential in an option or a variable.
++const SECRET_WORDS: &[&str] =
++    &["token", "apikey", "accesskey", "privatekey", "password", "passwd", "secret", "credential", "bearer", "authorization"];
++/// How well-known issued keys start.
++const KEY_PREFIXES: &[&str] = &["sk-", "ghp_", "gho_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "aiza", "akia"];
++
++/// Whether a command-line text has the shape of a credential: a
++/// `--token`-like option, a `NAME_KEY=` pair, a header, an issued key or a
++/// URL with a user part.
++fn carries_secret(text: &str) -> bool {
++    text.split_whitespace().any(|raw| {
++        let word = raw.trim_matches(['"', '\'']).to_ascii_lowercase();
++        let name = word.split(['=', ':']).next().unwrap_or_default();
++        let bare: String = name.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
++        let names_a_value = word.starts_with('-') || word.contains('=') || word.contains(':') || word == "bearer";
++        (names_a_value && SECRET_WORDS.iter().any(|w| bare.contains(w)))
++            || word.split(['=', ':', ',']).any(|piece| KEY_PREFIXES.iter().any(|p| piece.starts_with(p)))
++            || has_user_part(&word)
++    })
++}
++
++/// `scheme://user@host`, or `user:password@host` without a scheme.
++fn has_user_part(word: &str) -> bool {
++    let (authority, url) = match word.split_once("://") {
++        Some((_, rest)) => (rest, true),
++        None => (word, false),
++    };
++    let authority = authority.split(['/', '\\', '?']).next().unwrap_or_default();
++    authority.rsplit_once('@').is_some_and(|(user, _)| url || user.contains(':'))
++}
++
++/// The entries that pass, in order, and one note for each that does not: a
++/// bad entry, or an id that an earlier entry has.
++#[must_use]
++pub fn accept(servers: &[ExternalMcpServer]) -> (Vec<ExternalMcpServer>, Vec<String>) {
++    let (mut kept, mut notes, mut ids) = (Vec::new(), Vec::new(), BTreeSet::new());
++    for (index, server) in servers.iter().enumerate() {
++        match server.check() {
++            // A refused id is not repeated: it can be any text.
++            Err(why) if check_server_id(&server.id).is_err() => {
++                notes.push(format!("external MCP server {} ignored: {why}", index + 1));
++            }
++            Err(why) => notes.push(format!("external MCP server '{}' ignored: {why}", server.id)),
++            Ok(()) if !ids.insert(server.id.as_str()) => {
++                notes.push(format!("external MCP server '{}' ignored: the id is used twice", server.id));
++            }
++            Ok(()) => kept.push(server.clone()),
++        }
++    }
++    (kept, notes)
++}
++
++/// Read the list as the file has it. One bad entry never takes the others
++/// or the rest of the preferences down.
++pub(crate) fn from_value(value: Option<Value>, notes: &mut Vec<String>) -> Vec<ExternalMcpServer> {
++    let rows = match value {
++        None | Some(Value::Null) => return Vec::new(),
++        Some(Value::Array(rows)) => rows,
++        Some(_) => {
++            notes.push("externalMcpServers is not a list - ignored".into());
++            return Vec::new();
++        }
++    };
++    let mut read = Vec::new();
++    for (index, row) in rows.into_iter().enumerate() {
++        // The serde error can quote a value of the file, so it is not shown.
++        match serde_json::from_value(row) {
++            Ok(server) => read.push(server),
++            Err(_) => notes.push(format!("external MCP server {} ignored: not a server entry", index + 1)),
++        }
++    }
++    let (kept, refused) = accept(&read);
++    notes.extend(refused);
++    kept
++}
++
++/// The list as the file gets it: `None` when it has no entry. A refused
++/// entry is left out and logged; the rest is written.
++pub(crate) fn to_value(servers: &[ExternalMcpServer]) -> Option<Value> {
++    let (kept, notes) = accept(servers);
++    for note in notes {
++        tracing::warn!("preferences: {note}");
++    }
++    if kept.is_empty() {
++        return None;
++    }
++    serde_json::to_value(kept)
++        .inspect_err(|e| tracing::warn!("preferences: external MCP servers not serialised: {e}"))
++        .ok()
++}
+diff --git a/crates/app/tests/mcp_provider.rs b/crates/app/tests/mcp_provider.rs
+index 5426e87978..5b947470be 100644
+--- a/crates/app/tests/mcp_provider.rs
++++ b/crates/app/tests/mcp_provider.rs
+@@ -1,7 +1,13 @@
+ //! Provider schemas, calls, and local fallbacks for the live MCP surface.
+ //! Provenance: public provider API formats and the issue #1943 contract.
+ //! Gate map: covers app::mcp::provider, app::mcp::provider_calls,
+-//! app::mcp::fallback, app::mcp::schema_validation, app::mcp::tools.
++//! app::mcp::fallback, app::mcp::schema_validation, app::mcp::tools,
++//! app::mcp::external_tools, app::mcp::external_client, app::mcp::external_child (#3812).
++
++#[path = "mcp_provider/external_client.rs"]
++mod external_client;
++#[path = "mcp_provider/external_tools.rs"]
++mod external_tools;
+ 
+ use camcraft_app::mcp::Server;
+ use camcraft_app::mcp::provider::{
+diff --git a/crates/app/tests/mcp_provider/external_client.rs b/crates/app/tests/mcp_provider/external_client.rs
+new file mode 100644
+index 0000000000..0a6126ddc7
+--- /dev/null
++++ b/crates/app/tests/mcp_provider/external_client.rs
+@@ -0,0 +1,266 @@
++//! #3812: the stdio client against our own `camcraft-cli mcp` and against a
++//! stand-in server that misbehaves. Offline; no test reads a clock.
++
++use camcraft_app::mcp::external_client::{ClientError, ExternalClient, Limits};
++use camcraft_app::prefs::ExternalMcpServer;
++use serde_json::json;
++use std::sync::atomic::AtomicBool;
++use std::time::Duration;
++
++static GO: AtomicBool = AtomicBool::new(false);
++
++/// Long limits: what must be answered is, on a slow machine too.
++fn patient() -> Limits {
++    Limits { handshake: Duration::from_secs(60), call: Duration::from_secs(60), ..Limits::default() }
++}
++
++fn server(command: &str, args: &[&str]) -> ExternalMcpServer {
++    ExternalMcpServer {
++        id: "solidcraft".into(),
++        command: command.into(),
++        args: args.iter().map(|a| (*a).to_owned()).collect(),
++        enabled: true,
++        ..ExternalMcpServer::default()
++    }
++}
++
++/// `camcraft-cli` is a binary of this package, so cargo built it.
++#[test]
++fn a_real_stdio_server_answers_handshake_list_and_call() {
++    let real = server(env!("CARGO_BIN_EXE_camcraft-cli"), &["mcp"]);
++    let mut client = ExternalClient::connect(&real, patient(), &GO).expect("handshake");
++    let listing = client.list_tools(&GO).expect("tools/list");
++    assert!(listing.refused.is_empty(), "{:?}", listing.refused);
++    assert_eq!(listing.tools.len(), super::live_tools().len());
++    let job = client.call_tool("solidcraft__get_job", &json!({}), &GO).expect("tools/call");
++    assert_eq!(job["isError"], false, "{job}");
++    // A refusal of the tool is an answer, not an error of the session.
++    let refused = client.call_tool("solidcraft__generate", &json!({"name":"no such"}), &GO).expect("an answer");
++    assert_eq!(refused["isError"], true, "{refused}");
++    for (name, args) in [("get_job", json!({})), ("solidcraft__none", json!({})), ("solidcraft__get_job", json!([]))] {
++        assert!(matches!(client.call_tool(name, &args, &GO), Err(ClientError::Refused(_))), "{name}");
++    }
++}
++
++#[test]
++fn a_program_that_is_missing_is_an_error() {
++    let missing = server("camcraft-no-such-program", &[]);
++    assert!(matches!(ExternalClient::connect(&missing, patient(), &GO), Err(ClientError::Closed(_))));
++}
++
++#[cfg(unix)]
++mod stub {
++    use super::*;
++    use serde_json::Value;
++    use std::path::{Path, PathBuf};
++    use std::process::Command;
++    use std::sync::atomic::Ordering;
++
++    /// A folder for one test's stand-in, removed at the end.
++    struct Bench(PathBuf);
++
++    impl Bench {
++        fn new(tag: &str) -> Self {
++            let dir = std::env::temp_dir().join(format!("camcraft_mcp_client_{tag}_{}", std::process::id()));
++            let _ = std::fs::remove_dir_all(&dir);
++            std::fs::create_dir_all(&dir).expect("folder");
++            Self(dir)
++        }
++
++        fn server(&self, mode: &str) -> ExternalMcpServer {
++            let stub = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/stubs/mcp_stub.sh");
++            server("sh", &[&stub.to_string_lossy(), mode, &self.0.to_string_lossy()])
++        }
++
++        fn listed(&self, mode: &str, limits: Limits) -> ExternalClient {
++            let mut client = ExternalClient::connect(&self.server(mode), limits, &GO).expect("handshake");
++            client.list_tools(&GO).expect("tools/list");
++            client
++        }
++
++        fn read(&self, name: &str) -> String {
++            std::fs::read_to_string(self.0.join(name)).unwrap_or_default()
++        }
++
++        /// The stand-in's process is gone and collected.
++        fn gone(&self) -> bool {
++            let pid = self.read("pid");
++            assert!(!pid.trim().is_empty(), "the stand-in started");
++            !Command::new("kill").args(["-0", pid.trim()]).output().expect("kill -0").status.success()
++        }
++    }
++
++    impl Drop for Bench {
++        fn drop(&mut self) {
++            let _ = std::fs::remove_dir_all(&self.0);
++        }
++    }
++
++    fn echo(client: &mut ExternalClient, cancel: &AtomicBool) -> Result<String, ClientError> {
++        let answer = client.call_tool("solidcraft__echo", &json!({}), cancel)?;
++        Ok(answer["content"][0]["text"].as_str().unwrap_or_default().to_owned())
++    }
++
++    /// Wait for the stand-in to have read `word`, then set the flag.
++    fn cancel_after(bench: &Bench, word: &str, cancel: &AtomicBool) {
++        for _ in 0..3000 {
++            if bench.read("seen").contains(word) {
++                break;
++            }
++            std::thread::sleep(Duration::from_millis(20));
++        }
++        cancel.store(true, Ordering::Relaxed);
++    }
++
++    #[test]
++    fn a_disabled_server_is_never_started() {
++        let bench = Bench::new("disabled");
++        let off = ExternalMcpServer { enabled: false, ..bench.server("ok") };
++        assert!(matches!(ExternalClient::connect(&off, patient(), &GO), Err(ClientError::Disabled(_))));
++        let mut secret = bench.server("ok");
++        secret.args.push("--token=HUSH".into());
++        let Err(ClientError::Refused(why)) = ExternalClient::connect(&secret, patient(), &GO) else {
++            panic!("a command line with a secret is refused");
++        };
++        assert!(!why.contains("HUSH"), "{why}");
++        assert!(!bench.0.join("pid").exists(), "nothing ran");
++    }
++
++    #[test]
++    fn handshake_list_pages_and_call() {
++        let bench = Bench::new("ok");
++        let mut client = ExternalClient::connect(&bench.server("ok"), patient(), &GO).expect("handshake");
++        let listing = client.list_tools(&GO).expect("tools/list");
++        let names: Vec<_> = listing.tools.iter().map(|t| t.full_name()).collect();
++        assert_eq!(names, ["solidcraft__echo", "solidcraft__undo"], "two pages, under the prefix");
++        assert_eq!(listing.refused.len(), 1, "{:?}", listing.refused);
++        assert_eq!(echo(&mut client, &GO).as_deref(), Ok("fresh"));
++        let seen: Vec<Value> =
++            bench.read("seen").lines().map(|l| serde_json::from_str(l).expect("one JSON message on each line")).collect();
++        let methods: Vec<_> = seen.iter().filter_map(|m| m["method"].as_str()).collect();
++        assert_eq!(methods, ["initialize", "notifications/initialized", "tools/list", "tools/list", "tools/call"]);
++        assert_eq!(seen[0]["params"]["protocolVersion"], "2025-06-18");
++        assert!(seen.iter().all(|m| m["jsonrpc"] == "2.0"));
++        let reply = |id: &str| seen.iter().find(|m| m["id"] == id).unwrap_or_else(|| panic!("a reply to {id}"));
++        assert_eq!(reply("ask-1")["result"], json!({}), "a ping is answered");
++        assert_eq!(reply("ask-2")["error"]["code"], -32601, "any other request is refused");
++        assert_eq!(seen.last().expect("a call")["params"], json!({"name":"echo","arguments":{}}), "the server's own name");
++        drop(client);
++        assert!(bench.gone());
++    }
++
++    #[test]
++    fn a_wrong_protocol_version_is_refused() {
++        let bench = Bench::new("version");
++        let Err(ClientError::Closed(why)) = ExternalClient::connect(&bench.server("oldversion"), patient(), &GO) else {
++            panic!("an older revision is refused");
++        };
++        assert!(why.contains("2025-06-18"), "{why}");
++        assert!(bench.gone());
++    }
++
++    #[test]
++    fn a_cancelled_handshake_stops_the_child_and_sends_no_cancel() {
++        let bench = Bench::new("mute");
++        let cancel = AtomicBool::new(false);
++        let end = std::thread::scope(|scope| {
++            scope.spawn(|| cancel_after(&bench, "initialize", &cancel));
++            ExternalClient::connect(&bench.server("mute"), patient(), &cancel).err()
++        });
++        assert_eq!(end, Some(ClientError::Cancelled("initialize")));
++        assert!(bench.gone());
++        assert_eq!(bench.read("seen").lines().count(), 1, "initialize only: {}", bench.read("seen"));
++    }
++
++    #[test]
++    fn a_timed_out_call_leaves_the_session_usable() {
++        let bench = Bench::new("timeout");
++        let mut client = bench.listed("hang", patient());
++        client.set_call_limit(Duration::from_millis(50));
++        assert_eq!(echo(&mut client, &GO), Err(ClientError::Timeout("tools/call")));
++        client.set_call_limit(Duration::from_secs(60));
++        // The stand-in now sends the late answer first: it is not taken.
++        assert_eq!(echo(&mut client, &GO).as_deref(), Ok("fresh"));
++        assert!(bench.read("seen").contains("notifications/cancelled"), "{}", bench.read("seen"));
++    }
++
++    #[test]
++    fn a_cancelled_call_returns_and_tells_the_server() {
++        let bench = Bench::new("cancel");
++        let mut client = bench.listed("hang", patient());
++        let cancel = AtomicBool::new(false);
++        let end = std::thread::scope(|scope| {
++            scope.spawn(|| cancel_after(&bench, "tools/call", &cancel));
++            echo(&mut client, &cancel)
++        });
++        assert_eq!(end, Err(ClientError::Cancelled("tools/call")));
++        assert_eq!(echo(&mut client, &GO).as_deref(), Ok("fresh"));
++        let seen = bench.read("seen");
++        let note = seen.lines().find(|l| l.contains("notifications/cancelled")).expect("the server was told");
++        let call = seen.lines().find(|l| l.contains("tools/call")).expect("the call");
++        let parse = |l: &str| serde_json::from_str::<Value>(l).expect("json");
++        assert_eq!(parse(note)["params"]["requestId"], parse(call)["id"]);
++    }
++
++    #[test]
++    fn a_crashed_child_is_an_error_and_reconnects() {
++        let bench = Bench::new("crash");
++        let mut client = bench.listed("crash", patient());
++        assert!(matches!(echo(&mut client, &GO), Err(ClientError::Closed(_))));
++        assert!(bench.gone());
++        assert!(matches!(echo(&mut client, &GO), Err(ClientError::Closed(_))), "it stays closed");
++        let mut again = bench.listed("ok", patient());
++        assert_eq!(echo(&mut again, &GO).as_deref(), Ok("fresh"));
++    }
++
++    #[test]
++    fn an_endless_line_is_refused() {
++        let bench = Bench::new("flood");
++        let mut client = bench.listed("flood", Limits { max_line: 100_000, ..patient() });
++        let Err(ClientError::Closed(why)) = echo(&mut client, &GO) else { panic!("an endless line is refused") };
++        assert!(why.contains("longer than 100000"), "{why}");
++        assert!(bench.gone());
++    }
++
++    #[test]
++    fn a_non_json_line_closes_the_session() {
++        let bench = Bench::new("noise");
++        let mut client = bench.listed("noise", patient());
++        let Err(ClientError::Closed(why)) = echo(&mut client, &GO) else { panic!("noise is refused") };
++        assert!(why.contains("not a JSON-RPC message"), "{why}");
++        assert!(bench.gone());
++    }
++
++    #[test]
++    fn drop_stops_a_child_that_ignores_eof() {
++        let bench = Bench::new("stay");
++        let client = bench.listed("stay", patient());
++        assert!(!bench.gone(), "it runs before the drop");
++        drop(client);
++        assert!(bench.gone(), "it was killed and collected");
++    }
++
++    /// The test runs itself again with provider keys in the environment:
++    /// setting a variable of a threaded process is not safe.
++    #[test]
++    fn secrets_of_the_environment_do_not_reach_the_child() {
++        const NAME: &str = "external_client::stub::secrets_of_the_environment_do_not_reach_the_child";
++        const MARK: &str = "CAMCRAFT_TEST_MCP_CHILD";
++        if std::env::var_os(MARK).is_none() {
++            let mut again = Command::new(std::env::current_exe().expect("this test"));
++            again.args([NAME, "--exact"]).env(MARK, "kept");
++            for name in ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "gh_token", "DB_PASSWORD"] {
++                again.env(name, "HUSH");
++            }
++            let out = again.output().expect("run again");
++            let text = String::from_utf8_lossy(&out.stdout).into_owned();
++            assert!(out.status.success() && text.contains("1 passed"), "{text}");
++            return;
++        }
++        let bench = Bench::new("env");
++        drop(bench.listed("ok", patient()));
++        let env = bench.read("env");
++        assert!(env.contains(&format!("{MARK}=kept")), "an ordinary variable is passed on");
++        assert!(!env.contains("HUSH"), "{env}");
++    }
++}
+diff --git a/crates/app/tests/mcp_provider/external_tools.rs b/crates/app/tests/mcp_provider/external_tools.rs
+new file mode 100644
+index 0000000000..3d19a2e6ba
+--- /dev/null
++++ b/crates/app/tests/mcp_provider/external_tools.rs
+@@ -0,0 +1,136 @@
++//! #3812: external tools in each provider's format, under names that no
++//! built-in tool can have.
++
++use super::live_tools;
++use camcraft_app::mcp::external_tools::{ExternalTool, SEPARATOR, check_server_id, from_list};
++use camcraft_app::mcp::provider::{Provider, ToolSet, tools_with_external};
++use serde_json::{Value, json};
++
++const PROVIDERS: [Provider; 4] =
++    [Provider::Anthropic, Provider::OpenAiChat, Provider::OpenAiResponses, Provider::Gemini];
++
++fn listed(rows: &[Value]) -> (Vec<ExternalTool>, Vec<String>) {
++    from_list("solidcraft", rows).expect("a legal id")
++}
++
++#[test]
++fn external_tools_map_to_every_provider_with_the_prefix() {
++    let (tools, refused) = listed(&[
++        json!({"name":"bare","inputSchema":{"type":"object"}}),
++        json!({"name":"rich","description":"Rich.","inputSchema":{
++            "$schema":"https://json-schema.org/draft/2020-12/schema",
++            "type":"object",
++            "$defs":{"size":{"type":["number","null"],"$comment":"mm"}},
++            "properties":{"width":{"$ref":"#/$defs/size"}},
++            "additionalProperties":{"type":["string","null"]}
++        }}),
++    ]);
++    assert!(refused.is_empty(), "{refused:?}");
++    for provider in PROVIDERS {
++        let payload = tools_with_external(provider, ToolSet::Core, &tools);
++        let rows = if provider == Provider::Gemini {
++            assert_eq!(payload.len(), 1, "one functionDeclarations wrapper");
++            payload[0]["functionDeclarations"].as_array().expect("rows").clone()
++        } else {
++            payload
++        };
++        let find = |name: &str| {
++            let schema = |row: &Value| match provider {
++                Provider::Anthropic => row["input_schema"].clone(),
++                Provider::OpenAiChat => row["function"]["parameters"].clone(),
++                Provider::OpenAiResponses => row["parameters"].clone(),
++                Provider::Gemini => row["parametersJsonSchema"].clone(),
++            };
++            let body = |row: &Value| if provider == Provider::OpenAiChat { row["function"].clone() } else { row.clone() };
++            let row = rows.iter().find(|r| body(r)["name"] == name).unwrap_or_else(|| panic!("{provider:?} {name}"));
++            (body(row), schema(row))
++        };
++        let (_, bare) = find("solidcraft__bare");
++        assert_eq!(bare, json!({"type":"object","properties":{}}), "{provider:?}: properties is stated");
++        let (row, rich) = find("solidcraft__rich");
++        assert_eq!(row["description"], "Rich.");
++        assert_eq!(rich["properties"], json!({"width":{"$ref":"#/$defs/size"}}), "{provider:?}");
++        if provider == Provider::Gemini {
++            assert!(rich.get("$schema").is_none());
++            let size = &rich["$defs"]["size"];
++            assert_eq!(size["anyOf"], json!([{"type":"number"},{"type":"null"}]));
++            assert_eq!(rich["additionalProperties"], json!({"anyOf":[{"type":"string"},{"type":"null"}]}));
++        } else {
++            assert_eq!(rich["$defs"]["size"]["type"], json!(["number", "null"]));
++            assert_eq!(rich["additionalProperties"], json!({"type":["string","null"]}));
++        }
++        if matches!(provider, Provider::OpenAiChat | Provider::OpenAiResponses) {
++            assert_eq!(row["strict"], false, "optional fields stay optional");
++        }
++    }
++}
++
++/// The external rows come after the built-in ones, which keep the order
++/// and the names of the live `tools/list`.
++#[test]
++fn external_tools_follow_the_built_in_tools_in_order() {
++    let live: Vec<Value> = live_tools().iter().map(|t| t["name"].clone()).collect();
++    let (tools, _) = listed(&[json!({"name":"echo","inputSchema":{"type":"object"}})]);
++    for provider in PROVIDERS {
++        let payload = tools_with_external(provider, ToolSet::Full, &tools);
++        let rows = match provider {
++            Provider::Gemini => payload[0]["functionDeclarations"].as_array().expect("rows").clone(),
++            _ => payload,
++        };
++        let names: Vec<Value> = rows
++            .iter()
++            .map(|r| if provider == Provider::OpenAiChat { r["function"]["name"].clone() } else { r["name"].clone() })
++            .collect();
++        let (last, built_in) = names.split_last().expect("rows");
++        assert_eq!(built_in, live.as_slice(), "{provider:?}");
++        assert_eq!(last, "solidcraft__echo", "{provider:?}");
++    }
++}
++
++#[test]
++fn external_names_never_shadow_a_built_in() {
++    let built_in = live_tools();
++    for tool in &built_in {
++        let name = tool["name"].as_str().expect("name");
++        assert!(!name.contains(SEPARATOR), "{name} looks like an external name");
++    }
++    // Every built-in name, offered by a server, gets the prefix.
++    let (tools, refused) = listed(&built_in);
++    assert!(refused.is_empty() && tools.len() == built_in.len(), "{refused:?}");
++    for (tool, row) in tools.iter().zip(&built_in) {
++        assert_eq!(tool.remote_name(), row["name"]);
++        assert_eq!(tool.full_name().split_once(SEPARATOR), Some(("solidcraft", tool.remote_name())));
++    }
++    for id in ["", "1a", "-a", "a_b", "a__b", "a.b", "a b", "\u{e4}", &"a".repeat(33)] {
++        assert!(check_server_id(id).is_err(), "{id:?}");
++        assert!(from_list(id, &[]).is_err(), "{id:?}");
++    }
++}
++
++#[test]
++fn a_bad_external_tool_is_refused_and_hides_no_other() {
++    let object = json!({"type":"object"});
++    let bad = [
++        json!({"inputSchema":object}),
++        json!({"name":"","inputSchema":object}),
++        json!({"name":"a b","inputSchema":object}),
++        json!({"name":"a.b","inputSchema":object}),
++        json!({"name":"n".repeat(60),"inputSchema":object}),
++        json!({"name":"no_schema"}),
++        json!({"name":"not_object","inputSchema":{"type":"string"}}),
++        json!({"name":"top","inputSchema":{"type":"object","oneOf":[{}]}}),
++        json!({"name":"props","inputSchema":{"type":"object","properties":[]}}),
++        json!({"name":"remote","inputSchema":{"type":"object","properties":{"a":{"$ref":"https://example.com/s"}}}}),
++        json!({"name":"dangling","inputSchema":{"type":"object","properties":{"a":{"$ref":"#/$defs/none"}}}}),
++        json!("text"),
++    ];
++    let mut rows = vec![json!({"name":"good","inputSchema":object})];
++    rows.extend(bad.iter().cloned());
++    rows.push(json!({"name":"good","inputSchema":object}));
++    rows.push(json!({"name":"later","inputSchema":object}));
++    let (tools, refused) = listed(&rows);
++    let names: Vec<_> = tools.iter().map(ExternalTool::full_name).collect();
++    assert_eq!(names, ["solidcraft__good", "solidcraft__later"]);
++    assert_eq!(refused.len(), bad.len() + 1, "{refused:?}");
++    assert!(refused.iter().any(|r| r.contains("solidcraft__good") && r.contains("twice")), "{refused:?}");
++}
+diff --git a/crates/app/tests/view_prefs.rs b/crates/app/tests/view_prefs.rs
+index 9dc2737131..84b1ba91ba 100644
+--- a/crates/app/tests/view_prefs.rs
++++ b/crates/app/tests/view_prefs.rs
+@@ -9,8 +9,9 @@
+ //! #889: the tool-holder import choice rides the same file.
+ //! #1945: so does the AI Chat's offline-only switch - and never a key.
+ //! #1873: so does the optional path of the cadmpeg program.
++//! #3812: so do the external MCP servers - and never a secret.
+ //!
+-//! Gate map (M4.4): covers app::prefs, app::commands (theme, color_vision).
++//! Gate map (M4.4): covers app::prefs, app::prefs_mcp, app::commands (theme, color_vision).
+ 
+ use std::path::PathBuf;
+ 
+@@ -150,6 +151,7 @@ fn offline_only_survives_and_the_file_stores_zero_keys() {
+         cadmpeg_path: Some("/opt/CAD tools/cadmpeg".into()),
+         check_for_updates: false,
+         last_update_check_utc: Some(1_795_348_000),
++        ..ViewPrefs::default()
+     };
+     prefs::save(&path, &all).expect("save");
+     let (back, note) = prefs::load(&path);
+@@ -236,3 +238,77 @@ fn update_check_preference_and_timestamp_survive_a_restart() {
+     assert_eq!(recovered.last_update_check_utc, None);
+     assert_eq!(notes.len(), 1);
+ }
++
++/// Read prefs text with this `externalMcpServers` list, and write it again:
++/// the written list, the written text and the load notes.
++fn rewrite(servers: &str) -> (Vec<serde_json::Value>, String, Vec<String>) {
++    let text = format!("{{\"format\":\"{FORMAT}\",\"colorVision\":\"tritan\",\"externalMcpServers\":{servers}}}");
++    let (read, notes) = ViewPrefs::from_json(&text).expect("the rest of the file reads");
++    assert_eq!(read.color_vision, ColorVision::Tritan, "the other preferences survive");
++    let written = read.to_json();
++    let v: serde_json::Value = serde_json::from_str(&written).expect("json");
++    (v["externalMcpServers"].as_array().cloned().unwrap_or_default(), written, notes)
++}
++
++/// #3812: an external MCP server survives a load and a save whole.
++#[test]
++fn external_servers_round_trip_in_prefs_json() {
++    let entry = serde_json::json!({
++        "id": "solidcraft", "command": "solidcraft-cli", "args": ["mcp", "--connect", "127.0.0.1:7777"],
++        "enabled": true, "trustedHash": "0123456789abcdef".repeat(4), "allowCloudData": true, "allowReadOnlyAuto": true,
++    });
++    let (kept, _, notes) = rewrite(&format!("[{entry}]"));
++    assert_eq!(kept, [entry]);
++    assert!(notes.is_empty(), "{notes:?}");
++    assert!(!ViewPrefs::default().to_json().contains("externalMcpServers"), "none is the absent key");
++}
++
++/// #3812: an entry that states no switch has each one off.
++#[test]
++fn external_server_defaults_are_off() {
++    let (kept, _, _) = rewrite(r#"[{"id":"solidcraft","command":"solidcraft-cli","args":["mcp"]}]"#);
++    assert_eq!(kept.len(), 1, "the entry is kept");
++    for switch in ["enabled", "allowCloudData", "allowReadOnlyAuto"] {
++        assert_ne!(kept[0][switch], true, "{switch} is off");
++    }
++    assert!(kept[0].get("trustedHash").is_none(), "nothing is trusted yet");
++}
++
++/// #3812: no secret text of a bad entry reaches the file or a note, and
++/// the good entries stay.
++#[test]
++fn external_server_secrets_never_reach_the_file() {
++    let (kept, written, notes) = rewrite(
++        r#"[{"id":"clean","command":"solidcraft-cli","args":["mcp"],"env":{"API":"HUSH0"},"apiKey":"HUSH1"},
++            {"id":"flag","command":"x","args":["--token","HUSH2"]},
++            {"id":"pair","command":"x","args":["MY_API_KEY=HUSH3"]},
++            {"id":"url","command":"x","args":["https://me:HUSH4@host/mcp"]},
++            {"id":"header","command":"x","args":["Authorization: Bearer HUSH5"]},
++            {"id":"shell","command":"sh","args":["-c","x --password=HUSH6"]},
++            {"id":"issued","command":"x","args":["sk-HUSH7"]},
++            {"id":"hash","command":"x","trustedHash":"HUSH8"},
++            {"id":"HUSH_9","command":"x"},
++            {"id":"type","command":{"HUSH10":1}},
++            {"id":"args","command":"x","args":"HUSH11"},
++            {"id":"last","command":"y"}]"#,
++    );
++    let ids: Vec<_> = kept.iter().map(|s| s["id"].as_str().unwrap_or_default()).collect();
++    assert_eq!(ids, ["clean", "last"]);
++    assert!(!written.contains("HUSH"), "{written}");
++    assert_eq!(notes.len(), 10, "each refused entry has a note: {notes:?}");
++    assert!(!notes.join(" ").contains("HUSH"), "{notes:?}");
++    assert!(notes.iter().any(|n| n.contains("'flag'") && n.contains("secret")), "{notes:?}");
++}
++
++/// #3812: the first entry of an id wins, and the other is named. A value
++/// that is not a list is noted.
++#[test]
++fn external_server_ids_are_unique() {
++    let (kept, _, notes) =
++        rewrite(r#"[{"id":"one","command":"first"},{"id":"one","command":"second"},{"id":"two","command":"third"}]"#);
++    let commands: Vec<_> = kept.iter().map(|s| s["command"].as_str().unwrap_or_default()).collect();
++    assert_eq!(commands, ["first", "third"]);
++    assert!(notes.len() == 1 && notes[0].contains("'one'"), "{notes:?}");
++    let (kept, _, notes) = rewrite(r#"{"id":"one"}"#);
++    assert!(kept.is_empty() && notes.len() == 1, "{notes:?}");
++}
+diff --git a/crates/ui/src/egui_app/tests/prefs_door.rs b/crates/ui/src/egui_app/tests/prefs_door.rs
+index 47132fc501..874bd10b32 100644
+--- a/crates/ui/src/egui_app/tests/prefs_door.rs
++++ b/crates/ui/src/egui_app/tests/prefs_door.rs
+@@ -94,3 +94,25 @@ fn a_pick_keeps_the_stated_cadmpeg_path() {
+     assert_eq!(saved.theme, light(), "the pick is written");
+     assert_eq!(saved.cadmpeg_path.as_deref(), Some("/opt/cad/cadmpeg"), "the path is still there");
+ }
++
++/// #3812: no control sets the external MCP servers yet, so a pick keeps
++/// those of the file. A refused entry goes, and takes no other with it.
++#[test]
++fn a_pick_keeps_the_external_mcp_servers() {
++    let store = temp_dir("mcp-servers").join(FILE_NAME);
++    let text = format!(
++        r#"{{"format":"{}","externalMcpServers":[{{"id":"solidcraft","command":"solidcraft-cli","args":["mcp"]}},
++            {{"id":"bad","command":"x","args":["--token","HUSH"]}},{{"id":"other","command":"y"}}]}}"#,
++        prefs::FORMAT
++    );
++    std::fs::write(&store, text).expect("a file with servers");
++    let mut state = State::new();
++    state.load_prefs_from(store.clone());
++    run(&mut state, CommandKind::SelectTheme(light()));
++    assert_eq!(prefs::load(&store).0.theme, light(), "the pick is written");
++    let saved = std::fs::read_to_string(&store).expect("read back");
++    let v: serde_json::Value = serde_json::from_str(&saved).expect("json");
++    let ids: Vec<_> = v["externalMcpServers"].as_array().into_iter().flatten().map(|s| &s["id"]).collect();
++    assert_eq!(ids, ["solidcraft", "other"]);
++    assert!(!saved.contains("HUSH"), "{saved}");
++}
+diff --git a/crates/ui/src/state_prefs.rs b/crates/ui/src/state_prefs.rs
+index 7dc71da6d0..4708c9bb43 100644
+--- a/crates/ui/src/state_prefs.rs
++++ b/crates/ui/src/state_prefs.rs
+@@ -63,16 +63,18 @@ impl State {
+ 
+     pub(crate) fn persist_prefs(&self) {
+         let Some(path) = &self.prefs_store else { return };
++        // #1873, #3812: no control sets the cadmpeg path (#1876) or the external
++        // MCP servers yet, so a save keeps what the file states.
++        let stated = prefs::load(path).0;
+         let now = ViewPrefs {
+             theme: theme_of(&self.world),
+             color_vision: color_vision_of(&self.world),
+             skip_tool_holders: !self.import_tool_holders,
+             ai_offline_only: self.ai_chat.offline_only,
+-            // #1873: no control sets this path yet (#1876), so a save keeps
+-            // the path that the file states.
+-            cadmpeg_path: prefs::load(path).0.cadmpeg_path,
++            cadmpeg_path: stated.cadmpeg_path,
+             check_for_updates: self.check_for_updates,
+             last_update_check_utc: self.last_update_check_utc,
++            external_mcp_servers: stated.external_mcp_servers,
+         };
+         // The refusal is logged where it happens (app::prefs::save); the
+         // choice in force stays right for this session either way.
+diff --git a/docs/decisions/3812-mcp-client.md b/docs/decisions/3812-mcp-client.md
+new file mode 100644
+index 0000000000..156e0865ac
+--- /dev/null
++++ b/docs/decisions/3812-mcp-client.md
+@@ -0,0 +1,60 @@
++## #3812 - An opt-in stdio client for external MCP servers
++
++**What was decided.**
++
++- The client speaks MCP revision 2025-06-18 only. A server that answers a
++  different revision, or that offers no tools, is stopped.
++- It starts an entry only when `enabled` is true. Nothing in the app calls
++  the client yet.
++- A timeout or a cancel sends `notifications/cancelled`, and the session
++  stays usable. The protocol does not permit that for `initialize`: a
++  handshake that does not end stops and collects the child.
++- A line that is too long, a line that is not JSON, or the end of the output
++  ends the session. A new `connect` is the recovery.
++- A server id starts with a letter and has letters, digits and `-` only. With
++  no underscore in the id, the first `__` of a full name ends it. No built-in
++  tool name contains `__`; a test keeps that true.
++- An external tool that a provider would refuse is not offered: a bad name, a
++  top-level combinator, or a `$ref` that is not in the schema. One bad schema
++  fails the whole chat request. `properties` is added when it is absent.
++- The child does not get an environment variable whose name contains KEY,
++  TOKEN, SECRET, PASSWORD, PASSWD or CREDENTIAL. The provider keys can be in
++  the environment. The other variables pass: the program needs `PATH`, the
++  home folder and the display. No shell reads the command.
++- `prefs.json` gets `externalMcpServers`. Its keys are camelCase, as each
++  other key of that file is; the issue writes them in snake_case.
++- A malformed entry, an entry with a repeated id, or an entry whose command
++  line seems to carry a secret is refused. On load it is left out, with a note
++  that never has the text of the command line. On save it is left out and
++  logged, and the rest of the file is written. The next save of any
++  preference thus removes a refused entry from the file.
++
++**Why.** An external program is untrusted input. Each wait has a limit, each
++name has one reading, and one bad server or tool does not hide the others.
++
++**Not done here.** `trusted_hash`, `allow_cloud_data` and
++`allow_read_only_auto` are stored and not enforced. The issue does not say
++what the hash covers. They must be enforced before the first caller of the
++client ships. The settings page and the chat dispatch are also not here.
++
++**Considered and dropped.**
++
++- An MCP SDK: a new dependency for four messages.
++- Empty environment for the child: it breaks programs that need a display or
++  a home folder.
++- An error from the whole save when one entry is refused: a theme pick must
++  still be saved.
++- A reader that skips lines that are not JSON: the specification forbids
++  them, and a skipped line can be a cut-off answer.
++
++**Limits.** The secret guard knows the usual shapes only: a credential option
++or variable, a header, the start of an issued key, a URL with a user part. It
++cannot find each secret, and it can refuse an innocent argument. On Windows
++the child can show a console window. A ping that comes between two calls is
++answered at the next call. Up to 256 of CamCraft's messages
++can wait for the writer thread; when the server reads none of them, the
++session ends with "the server does not read its input". A server that asks
++for more than 256 replies faster than its input is written also ends it.
++
++**Cost to change later.** Low. The wire, the child process, the tool names
++and the preferences are four modules.
+diff --git a/testdata/stubs/mcp_stub.sh b/testdata/stubs/mcp_stub.sh
+new file mode 100755
+index 0000000000..3f6140694c
+--- /dev/null
++++ b/testdata/stubs/mcp_stub.sh
+@@ -0,0 +1,57 @@
++#!/bin/sh
++# A stand-in stdio MCP server for crates/app/tests/mcp_provider/external_client.rs
++# (#3812), written from the public MCP specification (2025-06-18).
++# Use: mcp_stub.sh <mode> <folder>. It writes in the folder:
++#   pid    its process id
++#   env    its environment
++#   seen   each line it was sent
++# Modes: ok, oldversion, mute (no answer to initialize), hang (the first call
++# gets no answer until the next one), crash (it ends on a call), flood (one
++# endless line on a call), noise (a line that is not JSON on a call), stay (it
++# does not end when its input closes).
++mode=$1
++dir=$2
++echo $$ > "$dir/pid"
++env > "$dir/env"
++version=2025-06-18
++if [ "$mode" = oldversion ]; then version=2024-11-05; fi
++say() { printf '%s\n' "$1"; }
++answer() { say "{\"jsonrpc\":\"2.0\",\"id\":$1,\"result\":$2}"; }
++text() { answer "$1" "{\"content\":[{\"type\":\"text\",\"text\":\"$2\"}],\"isError\":false}"; }
++held=
++while IFS= read -r line; do
++    printf '%s\n' "$line" >> "$dir/seen"
++    id=${line#*\"id\":}
++    id=${id%%[,\}]*}
++    case "$line" in
++    *'"method":"initialize"'*)
++        if [ "$mode" != mute ]; then
++            answer "$id" "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"stub\",\"version\":\"1\"}}"
++        fi
++        ;;
++    *'"cursor":"page2"'*)
++        answer "$id" '{"tools":[{"name":"bad name","inputSchema":{"type":"object"}},{"name":"undo","inputSchema":{"type":"object"}}]}'
++        ;;
++    *'"method":"tools/list"'*)
++        say '{"jsonrpc":"2.0","method":"notifications/message","params":{}}'
++        say '{"jsonrpc":"2.0","id":"ask-1","method":"ping"}'
++        say '{"jsonrpc":"2.0","id":"ask-2","method":"roots/list"}'
++        answer "$id" '{"tools":[{"name":"echo","description":"Echo.","inputSchema":{"type":"object"}}],"nextCursor":"page2"}'
++        ;;
++    *'"method":"tools/call"'*)
++        case "$mode" in
++        hang)
++            if [ -z "$held" ]; then held=$id; continue; fi
++            text "$held" late
++            text "$id" fresh
++            ;;
++        crash) exit 3 ;;
++        # A fixed amount: a broken limit must not fill the memory.
++        flood) head -c 4000000 /dev/zero | tr '\0' 'x'; exec sleep 600 ;;
++        noise) say 'debug: not a message' ;;
++        *) text "$id" fresh ;;
++        esac
++        ;;
++    esac
++done
++if [ "$mode" = stay ]; then exec sleep 600; fi
+
+From d352065a10cb900528e42046a5949749df7e36d1 Mon Sep 17 00:00:00 2001
+From: Fisher Misenko <270999722+FS-Machineworks@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 22:35:16 -0500
+Subject: [PATCH 2/2] fix(mcp): keep refused prefs entries on save and pass the
+ child an env allow-list (#3812)
+
+---
+ crates/app/src/mcp/external_child.rs          | 35 ++++++++----
+ crates/app/src/mcp/external_client.rs         |  2 +-
+ crates/app/src/prefs.rs                       | 15 +++++-
+ crates/app/src/prefs_mcp.rs                   | 29 ++++++++--
+ .../app/tests/mcp_provider/external_client.rs | 33 ++++++++++--
+ crates/app/tests/view_prefs.rs                | 53 +++++++++++++++----
+ crates/ui/src/egui_app/tests/prefs_door.rs    | 31 ++++++-----
+ crates/ui/src/state_prefs.rs                  |  4 +-
+ docs/decisions/3812-mcp-client.md             | 33 ++++++++----
+ 9 files changed, 180 insertions(+), 55 deletions(-)
+
+diff --git a/crates/app/src/mcp/external_child.rs b/crates/app/src/mcp/external_child.rs
+index af9d19066a..7e54a8a0ff 100644
+--- a/crates/app/src/mcp/external_child.rs
++++ b/crates/app/src/mcp/external_child.rs
+@@ -20,9 +20,17 @@ const QUEUE: usize = 4;
+ /// Messages that wait for the writer thread: CamCraft's own, which are
+ /// small. A server that never reads fills it, and the session ends.
+ const SEND_QUEUE: usize = 256;
+-/// A variable whose name has one of these words does not reach the child:
+-/// CamCraft's own provider keys can be in the environment (`ai::secret`).
+-const SECRET_NAMES: &[&str] = &["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL"];
++/// The only variables of CamCraft's environment that each child gets, with
++/// those that its entry names. The environment can hold CamCraft's own
++/// provider keys (`ai::secret`), an SSH agent socket or a session cookie,
++/// and no list of secret names is complete: so the list names what passes.
++/// The program, its home, its user, its language, its temporary folder and
++/// the display; on Windows also the system folder and the Windows names of
++/// the same things.
++const PASSED_NAMES: &[&str] = &[
++    "PATH", "HOME", "USER", "LANG", "TMPDIR", "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR",
++    "SystemRoot", "PATHEXT", "USERPROFILE", "USERNAME", "TEMP", "TMP",
++];
+ 
+ /// A running server. Dropping it stops the child.
+ pub(super) struct ServerProcess {
+@@ -33,14 +41,23 @@ pub(super) struct ServerProcess {
+ }
+ 
+ impl ServerProcess {
+-    /// Start `command` with `args` as they are: no shell reads them.
+-    pub(super) fn spawn(command: &str, args: &[String], max_line: usize, grace: Duration) -> Result<Self, String> {
++    /// Start `command` with `args` as they are: no shell reads them. The
++    /// child gets only the variables of `PASSED_NAMES` and `pass_env`.
++    pub(super) fn spawn(
++        command: &str,
++        args: &[String],
++        pass_env: &[String],
++        max_line: usize,
++        grace: Duration,
++    ) -> Result<Self, String> {
+         let mut builder = Command::new(command);
+         builder.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+-        for (name, _) in std::env::vars_os() {
+-            let upper = name.to_string_lossy().to_ascii_uppercase();
+-            if SECRET_NAMES.iter().any(|word| upper.contains(word)) {
+-                builder.env_remove(&name);
++        builder.env_clear();
++        for (name, value) in std::env::vars_os() {
++            let text = name.to_string_lossy();
++            let same = |passed: &str| if cfg!(windows) { passed.eq_ignore_ascii_case(&text) } else { passed == text };
++            if PASSED_NAMES.iter().copied().chain(pass_env.iter().map(String::as_str)).any(same) {
++                builder.env(&name, value);
+             }
+         }
+         let mut child = builder.spawn().map_err(|e| format!("not started: {e}"))?;
+diff --git a/crates/app/src/mcp/external_client.rs b/crates/app/src/mcp/external_client.rs
+index e3e4ae9a05..cb64f8e7f6 100644
+--- a/crates/app/src/mcp/external_client.rs
++++ b/crates/app/src/mcp/external_client.rs
+@@ -93,7 +93,7 @@ impl ExternalClient {
+         if !server.enabled {
+             return Err(ClientError::Disabled(server.id.clone()));
+         }
+-        let process = ServerProcess::spawn(&server.command, &server.args, limits.max_line, limits.shutdown)
++        let process = ServerProcess::spawn(&server.command, &server.args, &server.pass_env, limits.max_line, limits.shutdown)
+             .map_err(ClientError::Closed)?;
+         let mut client = Self {
+             server_id: server.id.clone(),
+diff --git a/crates/app/src/prefs.rs b/crates/app/src/prefs.rs
+index a0033d1268..66b612ccff 100644
+--- a/crates/app/src/prefs.rs
++++ b/crates/app/src/prefs.rs
+@@ -61,6 +61,11 @@ pub struct ViewPrefs {
+     pub last_update_check_utc: Option<u64>,
+     /// #3812: external MCP servers; each is off until the person enables it.
+     pub external_mcp_servers: Vec<ExternalMcpServer>,
++    /// #3812: `externalMcpServers` as the file states it, refused entries
++    /// included. While `external_mcp_servers` is what this value reads as,
++    /// a save writes this value back: a save never removes text of the key
++    /// that the app did not change. `None`: the file has no such key.
++    pub external_mcp_servers_stated: Option<serde_json::Value>,
+ }
+ 
+ impl Default for ViewPrefs {
+@@ -74,6 +79,7 @@ impl Default for ViewPrefs {
+             check_for_updates: true,
+             last_update_check_utc: None,
+             external_mcp_servers: Vec::new(),
++            external_mcp_servers_stated: None,
+         }
+     }
+ }
+@@ -152,7 +158,10 @@ impl ViewPrefs {
+             cadmpeg_path,
+             check_for_updates,
+             last_update_check_utc,
+-            external_mcp_servers: crate::prefs_mcp::to_value(&self.external_mcp_servers),
++            external_mcp_servers: crate::prefs_mcp::to_value(
++                &self.external_mcp_servers,
++                self.external_mcp_servers_stated.as_ref(),
++            ),
+         };
+         serde_json::to_string_pretty(&disk).unwrap_or_else(|e| {
+             tracing::warn!("preferences not serialised: {e}");
+@@ -206,7 +215,8 @@ impl ViewPrefs {
+                 }
+             },
+         };
+-        let external_mcp_servers = crate::prefs_mcp::from_value(disk.external_mcp_servers, &mut notes);
++        let external_mcp_servers_stated = disk.external_mcp_servers.filter(|v| !v.is_null());
++        let external_mcp_servers = crate::prefs_mcp::from_value(external_mcp_servers_stated.clone(), &mut notes);
+         Ok((
+             Self {
+                 theme,
+@@ -217,6 +227,7 @@ impl ViewPrefs {
+                 check_for_updates,
+                 last_update_check_utc,
+                 external_mcp_servers,
++                external_mcp_servers_stated,
+             },
+             notes,
+         ))
+diff --git a/crates/app/src/prefs_mcp.rs b/crates/app/src/prefs_mcp.rs
+index 5193f321a6..bc860dbc0d 100644
+--- a/crates/app/src/prefs_mcp.rs
++++ b/crates/app/src/prefs_mcp.rs
+@@ -4,7 +4,9 @@
+ //!
+ //! An entry has no field for a secret, and one whose command line carries
+ //! an obvious credential is refused: on load and on save, by name and
+-//! never with its text. The guard knows the usual shapes only.
++//! never with its text. The guard knows the usual shapes only. A refused
++//! entry that the file states stays in the file, unused: a save writes the
++//! stated list back while no control of the app changes it.
+ //!
+ //! Provenance: our own design, specced from issue #3812.
+ 
+@@ -37,6 +39,11 @@ pub struct ExternalMcpServer {
+     /// Its read-only tools may run without a question. Stored only.
+     #[serde(default)]
+     pub allow_read_only_auto: bool,
++    /// The names of the variables of CamCraft's environment that the child
++    /// gets in addition to the few that each child gets. Names only: the
++    /// file never holds a value.
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub pass_env: Vec<String>,
+ }
+ 
+ impl ExternalMcpServer {
+@@ -50,6 +57,13 @@ impl ExternalMcpServer {
+         if std::iter::once(&self.command).chain(&self.args).any(|text| carries_secret(text)) {
+             return Err("the command line seems to carry a secret, which prefs.json never holds".into());
+         }
++        let is_name = |n: &String| {
++            n.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
++                && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
++        };
++        if !self.pass_env.iter().all(is_name) {
++            return Err("a passEnv entry is not a variable name".into());
++        }
+         let is_hash = |h: &String| h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+         if !self.trusted_hash.as_ref().is_none_or(is_hash) {
+             return Err("trustedHash is not 64 lower-case hex digits".into());
+@@ -134,9 +148,16 @@ pub(crate) fn from_value(value: Option<Value>, notes: &mut Vec<String>) -> Vec<E
+     kept
+ }
+ 
+-/// The list as the file gets it: `None` when it has no entry. A refused
+-/// entry is left out and logged; the rest is written.
+-pub(crate) fn to_value(servers: &[ExternalMcpServer]) -> Option<Value> {
++/// The list as the file gets it: `None` when it has no entry. While
++/// `servers` is what `stated` (the value of the file) reads as, `stated`
++/// is written back as it is, refused entries included. Else a refused entry
++/// is left out and logged, and the rest is written.
++pub(crate) fn to_value(servers: &[ExternalMcpServer], stated: Option<&Value>) -> Option<Value> {
++    if let Some(stated) = stated
++        && from_value(Some(stated.clone()), &mut Vec::new()) == servers
++    {
++        return Some(stated.clone());
++    }
+     let (kept, notes) = accept(servers);
+     for note in notes {
+         tracing::warn!("preferences: {note}");
+diff --git a/crates/app/tests/mcp_provider/external_client.rs b/crates/app/tests/mcp_provider/external_client.rs
+index 0a6126ddc7..1dcaa7a246 100644
+--- a/crates/app/tests/mcp_provider/external_client.rs
++++ b/crates/app/tests/mcp_provider/external_client.rs
+@@ -240,8 +240,10 @@ mod stub {
+         assert!(bench.gone(), "it was killed and collected");
+     }
+ 
+-    /// The test runs itself again with provider keys in the environment:
+-    /// setting a variable of a threaded process is not safe.
++    /// The test runs itself again with provider keys and other secrets in
++    /// the environment: setting a variable of a threaded process is not
++    /// safe. Only the few passed names and those that the entry names
++    /// (`passEnv`) reach the child; no list of secret names is complete.
+     #[test]
+     fn secrets_of_the_environment_do_not_reach_the_child() {
+         const NAME: &str = "external_client::stub::secrets_of_the_environment_do_not_reach_the_child";
+@@ -249,7 +251,21 @@ mod stub {
+         if std::env::var_os(MARK).is_none() {
+             let mut again = Command::new(std::env::current_exe().expect("this test"));
+             again.args([NAME, "--exact"]).env(MARK, "kept");
+-            for name in ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "gh_token", "DB_PASSWORD"] {
++            let secrets = [
++                "ANTHROPIC_API_KEY",
++                "OPENAI_API_KEY",
++                "GEMINI_API_KEY",
++                "gh_token",
++                "DB_PASSWORD",
++                "SSH_AUTH_SOCK",
++                "NPM_CONFIG__AUTH",
++                "REGISTRY_AUTH",
++                "SITE_COOKIE",
++                "GITHUB_PAT",
++                "APP_SESSION",
++                "CAMCRAFT_TEST_MCP_UNNAMED",
++            ];
++            for name in secrets {
+                 again.env(name, "HUSH");
+             }
+             let out = again.output().expect("run again");
+@@ -258,9 +274,16 @@ mod stub {
+             return;
+         }
+         let bench = Bench::new("env");
+-        drop(bench.listed("ok", patient()));
++        // Through the file's form: the entry names MARK in `passEnv`.
++        let mut entry = serde_json::to_value(bench.server("ok")).expect("entry");
++        entry["passEnv"] = json!([MARK]);
++        let named: ExternalMcpServer = serde_json::from_value(entry).expect("entry");
++        let mut client = ExternalClient::connect(&named, patient(), &GO).expect("handshake");
++        client.list_tools(&GO).expect("tools/list");
++        drop(client);
+         let env = bench.read("env");
+-        assert!(env.contains(&format!("{MARK}=kept")), "an ordinary variable is passed on");
++        assert!(env.contains(&format!("{MARK}=kept")), "a variable that the entry names is passed on");
++        assert!(env.lines().any(|l| l.starts_with("PATH=")), "PATH is passed on: {env}");
+         assert!(!env.contains("HUSH"), "{env}");
+     }
+ }
+diff --git a/crates/app/tests/view_prefs.rs b/crates/app/tests/view_prefs.rs
+index 84b1ba91ba..fd63820b42 100644
+--- a/crates/app/tests/view_prefs.rs
++++ b/crates/app/tests/view_prefs.rs
+@@ -250,6 +250,14 @@ fn rewrite(servers: &str) -> (Vec<serde_json::Value>, String, Vec<String>) {
+     (v["externalMcpServers"].as_array().cloned().unwrap_or_default(), written, notes)
+ }
+ 
++/// Read prefs text with this `externalMcpServers` list: the ids that the
++/// app uses and the load notes.
++fn read(servers: &str) -> (Vec<String>, Vec<String>) {
++    let text = format!("{{\"format\":\"{FORMAT}\",\"externalMcpServers\":{servers}}}");
++    let (read, notes) = ViewPrefs::from_json(&text).expect("the rest of the file reads");
++    (read.external_mcp_servers.into_iter().map(|s| s.id).collect(), notes)
++}
++
+ /// #3812: an external MCP server survives a load and a save whole.
+ #[test]
+ fn external_servers_round_trip_in_prefs_json() {
+@@ -274,11 +282,11 @@ fn external_server_defaults_are_off() {
+     assert!(kept[0].get("trustedHash").is_none(), "nothing is trusted yet");
+ }
+ 
+-/// #3812: no secret text of a bad entry reaches the file or a note, and
+-/// the good entries stay.
++/// #3812: no secret text of a bad entry reaches a note or the list that the
++/// app uses, and the good entries stay.
+ #[test]
+ fn external_server_secrets_never_reach_the_file() {
+-    let (kept, written, notes) = rewrite(
++    let (ids, notes) = read(
+         r#"[{"id":"clean","command":"solidcraft-cli","args":["mcp"],"env":{"API":"HUSH0"},"apiKey":"HUSH1"},
+             {"id":"flag","command":"x","args":["--token","HUSH2"]},
+             {"id":"pair","command":"x","args":["MY_API_KEY=HUSH3"]},
+@@ -292,9 +300,7 @@ fn external_server_secrets_never_reach_the_file() {
+             {"id":"args","command":"x","args":"HUSH11"},
+             {"id":"last","command":"y"}]"#,
+     );
+-    let ids: Vec<_> = kept.iter().map(|s| s["id"].as_str().unwrap_or_default()).collect();
+     assert_eq!(ids, ["clean", "last"]);
+-    assert!(!written.contains("HUSH"), "{written}");
+     assert_eq!(notes.len(), 10, "each refused entry has a note: {notes:?}");
+     assert!(!notes.join(" ").contains("HUSH"), "{notes:?}");
+     assert!(notes.iter().any(|n| n.contains("'flag'") && n.contains("secret")), "{notes:?}");
+@@ -304,11 +310,38 @@ fn external_server_secrets_never_reach_the_file() {
+ /// that is not a list is noted.
+ #[test]
+ fn external_server_ids_are_unique() {
+-    let (kept, _, notes) =
+-        rewrite(r#"[{"id":"one","command":"first"},{"id":"one","command":"second"},{"id":"two","command":"third"}]"#);
+-    let commands: Vec<_> = kept.iter().map(|s| s["command"].as_str().unwrap_or_default()).collect();
++    let text = format!(
++        r#"{{"format":"{FORMAT}","externalMcpServers":[{{"id":"one","command":"first"}},{{"id":"one","command":"second"}},{{"id":"two","command":"third"}}]}}"#
++    );
++    let (p, notes) = ViewPrefs::from_json(&text).expect("the file reads");
++    let commands: Vec<_> = p.external_mcp_servers.iter().map(|s| s.command.as_str()).collect();
+     assert_eq!(commands, ["first", "third"]);
+     assert!(notes.len() == 1 && notes[0].contains("'one'"), "{notes:?}");
+-    let (kept, _, notes) = rewrite(r#"{"id":"one"}"#);
+-    assert!(kept.is_empty() && notes.len() == 1, "{notes:?}");
++    let (ids, notes) = read(r#"{"id":"one"}"#);
++    assert!(ids.is_empty() && notes.len() == 1, "{notes:?}");
++}
++
++/// #3812: a save never removes text of `externalMcpServers` that the app
++/// did not change. A refused entry (a value of a wrong type, a false
++/// positive of the secret guard, an upper-case hash) stays in the file,
++/// unused. A list that the app sets is still checked before it is written.
++#[test]
++fn a_save_keeps_the_refused_external_servers() {
++    let stated = r#"[{"id":"good","command":"x"},{"id":"typo","command":"x","enabled":"yes"},
++        {"id":"guard","command":"x","args":["--tokenizer=bpe"]},{"id":"hash","command":"x","trustedHash":"ABC"}]"#;
++    let (written, _, notes) = rewrite(stated);
++    assert_eq!(notes.len(), 3, "each refused entry has a note: {notes:?}");
++    assert_eq!(read(stated).0, ["good"], "a refused entry is not used");
++    let stated: Vec<serde_json::Value> = serde_json::from_str(stated).expect("json");
++    assert_eq!(written, stated, "the stated list is written back whole");
++    let set = ViewPrefs {
++        external_mcp_servers: vec![prefs::ExternalMcpServer {
++            id: "flag".into(),
++            command: "x".into(),
++            args: vec!["--token=HUSH".into()],
++            ..prefs::ExternalMcpServer::default()
++        }],
++        ..ViewPrefs::default()
++    };
++    assert!(!set.to_json().contains("HUSH"), "a list that the app sets is checked");
+ }
+diff --git a/crates/ui/src/egui_app/tests/prefs_door.rs b/crates/ui/src/egui_app/tests/prefs_door.rs
+index 874bd10b32..7fe3f016cd 100644
+--- a/crates/ui/src/egui_app/tests/prefs_door.rs
++++ b/crates/ui/src/egui_app/tests/prefs_door.rs
+@@ -96,23 +96,28 @@ fn a_pick_keeps_the_stated_cadmpeg_path() {
+ }
+ 
+ /// #3812: no control sets the external MCP servers yet, so a pick keeps
+-/// those of the file. A refused entry goes, and takes no other with it.
++/// those of the file. A refused entry stays too, byte for byte: a save
++/// never removes text that the app did not change.
+ #[test]
+ fn a_pick_keeps_the_external_mcp_servers() {
+     let store = temp_dir("mcp-servers").join(FILE_NAME);
+-    let text = format!(
+-        r#"{{"format":"{}","externalMcpServers":[{{"id":"solidcraft","command":"solidcraft-cli","args":["mcp"]}},
+-            {{"id":"bad","command":"x","args":["--token","HUSH"]}},{{"id":"other","command":"y"}}]}}"#,
+-        prefs::FORMAT
+-    );
+-    std::fs::write(&store, text).expect("a file with servers");
++    let rows = serde_json::json!([
++        {"args": ["mcp"], "command": "solidcraft-cli", "id": "solidcraft"},
++        {"args": ["--tokenizer=bpe"], "command": "x", "id": "refused"},
++        {"command": "y", "id": "other"},
++    ]);
++    // The list as the writer prints it: two-space indent, one level deep.
++    let pretty = serde_json::to_string_pretty(&rows).expect("json").replace('\n', "\n  ");
++    let block = format!("\"externalMcpServers\": {pretty}");
++    let text = format!("{{\n  \"format\": \"{}\",\n  {block}\n}}", prefs::FORMAT);
++    std::fs::write(&store, &text).expect("a file with servers");
+     let mut state = State::new();
+     state.load_prefs_from(store.clone());
+     run(&mut state, CommandKind::SelectTheme(light()));
+-    assert_eq!(prefs::load(&store).0.theme, light(), "the pick is written");
+-    let saved = std::fs::read_to_string(&store).expect("read back");
+-    let v: serde_json::Value = serde_json::from_str(&saved).expect("json");
+-    let ids: Vec<_> = v["externalMcpServers"].as_array().into_iter().flatten().map(|s| &s["id"]).collect();
+-    assert_eq!(ids, ["solidcraft", "other"]);
+-    assert!(!saved.contains("HUSH"), "{saved}");
++    let (saved, _) = prefs::load(&store);
++    assert_eq!(saved.theme, light(), "the pick is written");
++    let ids: Vec<_> = saved.external_mcp_servers.iter().map(|s| s.id.as_str()).collect();
++    assert_eq!(ids, ["solidcraft", "other"], "the refused entry is not used");
++    let written = std::fs::read_to_string(&store).expect("read back");
++    assert!(written.contains(&block), "the stated list is kept byte for byte:\n{written}");
+ }
+diff --git a/crates/ui/src/state_prefs.rs b/crates/ui/src/state_prefs.rs
+index 4708c9bb43..c90b967a0b 100644
+--- a/crates/ui/src/state_prefs.rs
++++ b/crates/ui/src/state_prefs.rs
+@@ -64,7 +64,8 @@ impl State {
+     pub(crate) fn persist_prefs(&self) {
+         let Some(path) = &self.prefs_store else { return };
+         // #1873, #3812: no control sets the cadmpeg path (#1876) or the external
+-        // MCP servers yet, so a save keeps what the file states.
++        // MCP servers yet, so a save keeps what the file states: the
++        // external MCP servers as its text, refused entries included.
+         let stated = prefs::load(path).0;
+         let now = ViewPrefs {
+             theme: theme_of(&self.world),
+@@ -75,6 +76,7 @@ impl State {
+             check_for_updates: self.check_for_updates,
+             last_update_check_utc: self.last_update_check_utc,
+             external_mcp_servers: stated.external_mcp_servers,
++            external_mcp_servers_stated: stated.external_mcp_servers_stated,
+         };
+         // The refusal is logged where it happens (app::prefs::save); the
+         // choice in force stays right for this session either way.
+diff --git a/docs/decisions/3812-mcp-client.md b/docs/decisions/3812-mcp-client.md
+index 156e0865ac..ab00f9c6ab 100644
+--- a/docs/decisions/3812-mcp-client.md
++++ b/docs/decisions/3812-mcp-client.md
+@@ -17,17 +17,24 @@
+ - An external tool that a provider would refuse is not offered: a bad name, a
+   top-level combinator, or a `$ref` that is not in the schema. One bad schema
+   fails the whole chat request. `properties` is added when it is absent.
+-- The child does not get an environment variable whose name contains KEY,
+-  TOKEN, SECRET, PASSWORD, PASSWD or CREDENTIAL. The provider keys can be in
+-  the environment. The other variables pass: the program needs `PATH`, the
+-  home folder and the display. No shell reads the command.
++- The child gets an allow-list of environment variables: `PATH`, `HOME`,
++  `USER`, `LANG`, `TMPDIR`, `DISPLAY`, `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`,
++  and on Windows `SystemRoot` with `PATHEXT`, `USERPROFILE`, `USERNAME`,
++  `TEMP` and `TMP` (the Windows names of the same things). It also gets the
++  variables that its entry names in `passEnv` (names only; the file holds
++  no value). The environment can hold the provider keys, an SSH agent socket
++  or a session cookie, and no list of secret names is complete (review of PR
++  #5164). No shell reads the command.
+ - `prefs.json` gets `externalMcpServers`. Its keys are camelCase, as each
+   other key of that file is; the issue writes them in snake_case.
+ - A malformed entry, an entry with a repeated id, or an entry whose command
+   line seems to carry a secret is refused. On load it is left out, with a note
+-  that never has the text of the command line. On save it is left out and
+-  logged, and the rest of the file is written. The next save of any
+-  preference thus removes a refused entry from the file.
++  that never has the text of the command line, and it is not used. A save
++  never removes text of `externalMcpServers` that the app did not change:
++  while the list in use is what the stated value reads as, the stated value
++  is written back as it is, refused entries included (as `cadmpegPath` is
++  kept). A list that the app sets is checked, and a refused entry of it is
++  left out and logged.
+ 
+ **Why.** An external program is untrusted input. Each wait has a limit, each
+ name has one reading, and one bad server or tool does not hide the others.
+@@ -40,8 +47,12 @@ client ships. The settings page and the chat dispatch are also not here.
+ **Considered and dropped.**
+ 
+ - An MCP SDK: a new dependency for four messages.
+-- Empty environment for the child: it breaks programs that need a display or
+-  a home folder.
++- An empty environment for the child: it breaks programs that need a display
++  or a home folder. The allow-list passes those.
++- A longer deny-list of secret words (`AUTH`, `COOKIE`, `PAT`, `SESSION`):
++  each new secret name needs a new word, and a missed one leaks.
++- Re-serialising only the accepted entries on save: it deleted an entry that
++  the person wrote by hand at the next theme pick.
+ - An error from the whole save when one entry is refused: a theme pick must
+   still be saved.
+ - A reader that skips lines that are not JSON: the specification forbids
+@@ -49,7 +60,9 @@ client ships. The settings page and the chat dispatch are also not here.
+ 
+ **Limits.** The secret guard knows the usual shapes only: a credential option
+ or variable, a header, the start of an issued key, a URL with a user part. It
+-cannot find each secret, and it can refuse an innocent argument. On Windows
++cannot find each secret, and it can refuse an innocent argument; the
++refused entry then stays in the file, unused. A program that needs a variable
++outside the allow-list fails until its entry names it in `passEnv`. On Windows
+ the child can show a console window. A ping that comes between two calls is
+ answered at the next call. Up to 256 of CamCraft's messages
+ can wait for the writer thread; when the server reads none of them, the
